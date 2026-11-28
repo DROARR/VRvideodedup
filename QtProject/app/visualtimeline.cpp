@@ -3,6 +3,7 @@
 #include "audiofingerprint.h"
 #include "ffmpeg.h"
 #include "ffmpegfileinput.h"
+#include "hardwaredecoding.h"
 #include "scancontrol.h"
 #include "visualfingerprint.h"
 
@@ -44,10 +45,17 @@ struct Decoder {
     int stream = -1;
     ffmpeg::AVRational timeBase{0, 1};
     int64_t start = 0;
-    ~Decoder() { ffmpeg::avcodec_free_context(&context); }
+    bool onCard = false;
+    ffmpeg::AVFrame* copy = nullptr; // a frame decoded on the card, copied back for the scaler
+    ~Decoder()
+    {
+        ffmpeg::av_frame_free(&copy);
+        ffmpeg::avcodec_free_context(&context); // before the slot is released, which frees the card's surfaces
+    }
+    HardwareDecoding::Slot slot; // released after the destructor body has freed the decoder using it
 };
 
-QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decoder& decoder)
+QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decoding decoding, Decoder& decoder)
 {
     decoder.stream = findVideoStream(format);
     if (decoder.stream < 0)
@@ -68,9 +76,23 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decoder
         // A scan already processes one video per core: one decoding thread each avoids oversubscribing them.
         decoder.context->thread_count = 1;
     }
+    if (decoding == Decoding::cardWhenFree) {
+        decoder.slot = HardwareDecoding::tryAcquire();
+        decoder.onCard = HardwareDecoding::attach(decoder.context, codec, decoder.slot);
+        if (!decoder.onCard)
+            decoder.slot = {}; // free the slot for a video the card can decode
+        else
+            decoder.copy = ffmpeg::av_frame_alloc();
+    }
     if (ffmpeg::avcodec_open2(decoder.context, codec, nullptr) < 0)
         return QStringLiteral("could not open the decoder for its picture");
     return {};
+}
+
+// The decoded frame where the scaler can read it: copied back from the card if decoded there. Null if that failed.
+const ffmpeg::AVFrame* readableFrame(const ffmpeg::AVFrame* frame, const Decoder& decoder)
+{
+    return decoder.copy != nullptr ? HardwareDecoding::toSystemMemory(frame, decoder.copy) : frame;
 }
 
 int64_t streamMs(int64_t timestamp, const Decoder& decoder)
@@ -130,31 +152,41 @@ int64_t medianSpacingMs(const std::vector<Sample>& samples)
 }
 } // namespace
 
-ExtractionResult extract(const QString& filePathName)
+namespace
+{
+// `triedCard`: the decoder was set up on the card, whether or not any picture came off it.
+ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, bool& triedCard)
 {
     ExtractionResult result;
+    triedCard = false;
     FfmpegFileInput input(filePathName, FfmpegFileInput::JUMPING_BUFFER_BYTES);
     if (input.context() == nullptr) {
         result.error = QStringLiteral("%1 to read its picture timeline").arg(input.error());
         return result;
     }
     Decoder decoder;
-    result.error = openDecoder(input.context(), true, decoder);
+    result.error = openDecoder(input.context(), true, decoding, decoder);
     if (!result.error.isEmpty())
         return result;
+    triedCard = decoder.onCard;
 
     ffmpeg::AVPacket* packet = ffmpeg::av_packet_alloc();
     ffmpeg::AVFrame* frame = ffmpeg::av_frame_alloc();
     ffmpeg::SwsContext* scaler = nullptr;
     int64_t lastSentMs = INT64_MIN;
     int skippedCorruptPackets = 0;
+    int failedCopiesFromCard = 0;
 
     auto receiveFrames = [&]() {
         while (ffmpeg::avcodec_receive_frame(decoder.context, frame) >= 0) {
             const int64_t timestamp = frameTimestamp(frame);
             if (timestamp != AV_NOPTS_VALUE) {
                 const int64_t ms = streamMs(timestamp, decoder);
-                const std::optional<uint64_t> phash = framePhash(frame, scaler);
+                result.decodedOnCard = result.decodedOnCard || frame->hw_frames_ctx != nullptr;
+                const ffmpeg::AVFrame* readable = readableFrame(frame, decoder);
+                const std::optional<uint64_t> phash = readable ? framePhash(readable, scaler) : std::nullopt;
+                if (readable == nullptr)
+                    ++failedCopiesFromCard;
                 if (phash && ms >= 0 && ms <= UINT32_MAX && result.samples.size() < MAX_SAMPLES)
                     result.samples.push_back({static_cast<uint32_t>(ms), *phash});
             }
@@ -259,21 +291,43 @@ ExtractionResult extract(const QString& filePathName)
     result.samples.erase(std::unique(result.samples.begin(), result.samples.end(),
                                      [](const Sample& l, const Sample& r) { return l.timeMs == r.timeMs; }),
                          result.samples.end());
+    if (failedCopiesFromCard > 0 && result.error.isEmpty())
+        result.error =
+            QStringLiteral("could not copy %1 pictures back from the graphics card").arg(failedCopiesFromCard);
     ffmpeg::sws_freeContext(scaler);
     ffmpeg::av_frame_free(&frame);
     ffmpeg::av_packet_free(&packet);
     return result;
 }
+} // namespace
 
-std::vector<Sample> decodeRange(const QString& filePathName, int64_t fromMs, int64_t toMs)
+ExtractionResult extract(const QString& filePathName, Decoding decoding)
+{
+    bool triedCard = false;
+    ExtractionResult result = extractOnce(filePathName, decoding, triedCard);
+    // The processor decodes anything FFmpeg can; the card may not (an unusual profile, a size beyond its limit, a
+    // driver problem), and then reports errors or yields no pictures. Redoing such a video on the processor keeps
+    // the card a pure speed-up: it never loses a timeline the processor would have found.
+    const bool stopped = ScanControl::stopRequested();
+    if (triedCard && !stopped && (!result.error.isEmpty() || result.samples.empty()))
+        result = extractOnce(filePathName, Decoding::processorOnly, triedCard);
+    return result;
+}
+
+namespace
+{
+std::vector<Sample> decodeRangeOnce(const QString& filePathName, int64_t fromMs, int64_t toMs, Decoding decoding,
+                                    bool& decodedOnCard)
 {
     std::vector<Sample> samples;
+    decodedOnCard = false;
     FfmpegFileInput input(filePathName);
     if (input.context() == nullptr)
         return samples;
     Decoder decoder;
-    if (!openDecoder(input.context(), false, decoder).isEmpty())
+    if (!openDecoder(input.context(), false, decoding, decoder).isEmpty())
         return samples;
+    decodedOnCard = decoder.onCard;
 
     const int64_t target =
         decoder.start + std::max<int64_t>(0, fromMs) * decoder.timeBase.den / (1000LL * decoder.timeBase.num);
@@ -294,8 +348,9 @@ std::vector<Sample> decodeRange(const QString& filePathName, int64_t fromMs, int
                 if (ms > toMs)
                     done = true;
                 else if (ms >= fromMs)
-                    if (const std::optional<uint64_t> phash = framePhash(frame, scaler))
-                        samples.push_back({static_cast<uint32_t>(std::max<int64_t>(ms, 0)), *phash});
+                    if (const ffmpeg::AVFrame* readable = readableFrame(frame, decoder))
+                        if (const std::optional<uint64_t> phash = framePhash(readable, scaler))
+                            samples.push_back({static_cast<uint32_t>(std::max<int64_t>(ms, 0)), *phash});
             }
             ffmpeg::av_frame_unref(frame);
             done = done || ++decoded > MAX_RANGE_FRAMES;
@@ -317,6 +372,16 @@ std::vector<Sample> decodeRange(const QString& filePathName, int64_t fromMs, int
     ffmpeg::sws_freeContext(scaler);
     ffmpeg::av_frame_free(&frame);
     ffmpeg::av_packet_free(&packet);
+    return samples;
+}
+} // namespace
+
+std::vector<Sample> decodeRange(const QString& filePathName, int64_t fromMs, int64_t toMs, Decoding decoding)
+{
+    bool decodedOnCard = false;
+    std::vector<Sample> samples = decodeRangeOnce(filePathName, fromMs, toMs, decoding, decodedOnCard);
+    if (samples.empty() && decodedOnCard && !ScanControl::stopRequested())
+        samples = decodeRangeOnce(filePathName, fromMs, toMs, Decoding::processorOnly, decodedOnCard);
     return samples;
 }
 

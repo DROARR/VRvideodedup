@@ -177,10 +177,12 @@ void Video::processVisualTimeline(const Db* cache)
     timer.start();
     VisualTimeline::ExtractionResult extraction = VisualTimeline::extract(_filePathName);
     if (_prefs.isVerbose())
-        Message::Get()->add(QStringLiteral("Read %1 keyframes of %2 in %3 s")
+        Message::Get()->add(QStringLiteral("Read %1 keyframes of %2 in %3 s on the %4")
                                 .arg(extraction.samples.size())
                                 .arg(QDir::toNativeSeparators(_filePathName))
-                                .arg(QString::number(timer.elapsed() / 1000.0, 'f', 1)));
+                                .arg(QString::number(timer.elapsed() / 1000.0, 'f', 1))
+                                .arg(extraction.decodedOnCard ? QStringLiteral("graphics card")
+                                                              : QStringLiteral("processor")));
     if (!extraction.error.isEmpty() && _prefs.isVerbose())
         Message::Get()->add(QStringLiteral("Picture timeline of %1 could not be fully read, so it may be missed as a cut "
                                            "copy: %2")

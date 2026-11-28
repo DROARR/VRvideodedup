@@ -123,6 +123,8 @@ set(PROJECT_SOURCES
     app/trimmedcopyfinder.h
     app/ffmpegfileinput.cpp
     app/ffmpegfileinput.h
+    app/hardwaredecoding.cpp
+    app/hardwaredecoding.h
     app/visualtimeline.cpp
     app/visualtimeline.h
     app/visualfingerprint.cpp

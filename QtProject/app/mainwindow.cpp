@@ -1,4 +1,6 @@
 #include "mainwindow.h"
+
+#include "hardwaredecoding.h"
 #include "prefs.h"
 #include "scancontrol.h"
 #include "trimmedcopyfinder.h"
@@ -400,6 +402,9 @@ void MainWindow::processVideos()
         addStatusMessage(QStringLiteral("\nFound %1 video file(s):\n").arg(_prefs._numberOfVideos));
     else
         addStatusMessage(QStringLiteral("\nFound %1 cached video file(s):\n").arg(_prefs._numberOfVideos));
+    // Says whether the graphics card helps, the first thing to check when reading keyframes is slow.
+    if (_prefs.detectCutCopiesByPicture() && _prefs.useCacheOption() != Prefs::CACHE_ONLY)
+        addStatusMessage(QStringLiteral("Keyframes decode on: %1\n").arg(HardwareDecoding::description()));
     if (_prefs._numberOfVideos > 0) {
         ui->selectThumbnails->setDisabled(true);
         ui->detectRotatedCopiesCheckbox->setDisabled(true);

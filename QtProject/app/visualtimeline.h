@@ -29,14 +29,23 @@ struct Sample {
     uint64_t phash = 0;
 };
 
+// Where pictures are decoded. The graphics card is used when it has a free slot and can decode the video, otherwise
+// the processor; processorOnly exists so tests can check both give the same timeline.
+enum class Decoding {
+    cardWhenFree,
+    processorOnly
+};
+
 struct ExtractionResult {
     std::vector<Sample> samples; // sorted by time
     QString error;               // decoding problem; samples then hold what could be read before it
+    bool decodedOnCard = false;  // pictures came off the graphics card (false when the processor redid the video)
 };
-ExtractionResult extract(const QString& filePathName);
+ExtractionResult extract(const QString& filePathName, Decoding decoding = Decoding::cardWhenFree);
 
 // Every decodable frame between two times, as samples: used to confirm an alignment frame by frame.
-std::vector<Sample> decodeRange(const QString& filePathName, int64_t fromMs, int64_t toMs);
+std::vector<Sample> decodeRange(const QString& filePathName, int64_t fromMs, int64_t toMs,
+                                Decoding decoding = Decoding::cardWhenFree);
 
 struct Alignment {
     bool aligned = false;

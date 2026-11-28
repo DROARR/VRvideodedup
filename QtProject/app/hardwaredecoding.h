@@ -1,0 +1,50 @@
+#ifndef HARDWAREDECODING_H
+#define HARDWAREDECODING_H
+
+#include <QString>
+
+#include "ffmpeg.h"
+
+// Decoding on the graphics card for picture timelines and their frame by frame checks.
+//
+// Why: matching cut copies by picture decodes hundreds of 8K keyframes per video, and on a VR library that kept the
+// processor at 85-90% while the graphics card's video decoder, built for exactly this, sat idle. FFmpeg's Windows
+// build already includes D3D11VA (VideoToolbox on macOS), so no new dependency is needed.
+//
+// Only a few decoders run on the card at once: an 8K decoder holds several hundred MB of video memory. Videos that
+// find no free slot decode on the processor meanwhile, so card and processor work side by side. Anything the card
+// cannot do (a codec, a size, a failure mid-file) falls back to the processor, which always works.
+namespace HardwareDecoding
+{
+// A slot on the card for one decoder, released when this goes out of scope. Empty when none is free or the card
+// cannot decode at all.
+class Slot
+{
+  public:
+    Slot() = default;
+    ~Slot();
+    Slot(Slot&& other) noexcept;
+    Slot& operator=(Slot&& other) noexcept;
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+    explicit operator bool() const { return _held; }
+
+  private:
+    friend Slot tryAcquire();
+    bool _held = false;
+};
+Slot tryAcquire();
+
+// Sets the decoder up to decode on the card, before avcodec_open2. False when this codec cannot: decode on the
+// processor then. The slot must outlive the decoder.
+bool attach(ffmpeg::AVCodecContext* context, const ffmpeg::AVCodec* codec, const Slot& slot);
+
+// A frame decoded on the card copied to memory the scaler can read; the frame itself when it already is there.
+// Null if the copy failed. `copy` is reused between calls.
+const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFrame* copy);
+
+// For the log: what decodes keyframes, e.g. "graphics card (d3d11va)" or "processor only".
+QString description();
+} // namespace HardwareDecoding
+
+#endif // HARDWAREDECODING_H

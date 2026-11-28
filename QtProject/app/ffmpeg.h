@@ -13,6 +13,8 @@ extern "C" {
 #include "libavformat/avformat.h"
 #include "libavutil/channel_layout.h"
 #include "libavutil/display.h"
+#include "libavutil/hwcontext.h"
+#include "libavutil/pixdesc.h"
 #include "libswresample/swresample.h"
 #include "libswscale/swscale.h"
 }
