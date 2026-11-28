@@ -2,6 +2,7 @@
 
 #include "ffmpeg.h"
 #include "ffmpegfileinput.h"
+#include "scancontrol.h"
 
 #include "opencv2/core.hpp"
 #include "opencv2/imgproc.hpp"
@@ -301,6 +302,10 @@ ExtractionResult extractPeaks(const QString& filePathName)
 
     bool keepReading = true;
     while (keepReading) {
+        if (ScanControl::stopRequested()) {
+            result.error = QStringLiteral("stopped by the user"); // an error, so partial peaks are never cached
+            break;
+        }
         const int read = ffmpeg::av_read_frame(formatContext, packet);
         if (read == AVERROR_EOF)
             break;

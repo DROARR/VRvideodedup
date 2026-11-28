@@ -1,5 +1,6 @@
 #include "trimmedcopyfinder.h"
 
+#include "scancontrol.h"
 #include "video.h"
 #include "visualfingerprint.h"
 
@@ -217,6 +218,8 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
     //    than kept for every video: candidates are few and building them takes milliseconds, while keeping them all
     //    would cost gigabytes on large libraries.
     QtConcurrent::blockingMap(candidates, [&](Candidate& candidate) {
+        if (ScanControl::stopRequested())
+            return; // cancelled: the pair stays unaligned, so it is neither confirmed nor reported
         const Video& first = *videos[withSound[candidate.first]];
         const Video& second = *videos[withSound[candidate.second]];
         candidate.alignment =
@@ -236,7 +239,7 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
     // 3. Confirm by picture, in parallel: each candidate decodes through its own copies, which are destroyed on this
     //    thread with the candidates, like they were created.
     QtConcurrent::blockingMap(candidates, [&](Candidate& candidate) {
-        if (!candidate.alignment.aligned)
+        if (!candidate.alignment.aligned || ScanControl::stopRequested())
             return;
         const std::optional<int> similarity =
             confirmWithCaptureCopies(*candidate.firstCapture, *candidate.secondCapture, candidate.alignment);
@@ -282,12 +285,18 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
 
     // Decoding only uses each candidate's own FFmpeg contexts, so candidates are confirmed in parallel.
     QtConcurrent::blockingMap(pictureCandidates, [&](PictureCandidate& candidate) {
+        if (ScanControl::stopRequested())
+            return;
         const Video& longer = *videos[candidate.longer];
         const Video& shorter = *videos[candidate.shorter];
         const VisualTimeline::Alignment alignment =
             VisualTimeline::align(longer.visualTimeline, shorter.visualTimeline, longer.duration, shorter.duration);
-        if (alignment.aligned)
+        if (alignment.aligned) {
             candidate.match = confirmTimeline(longer._filePathName, shorter._filePathName, alignment);
+            // A confirmation cut short by Stop decoded too few frames to be trusted.
+            if (ScanControl::stopRequested())
+                candidate.match.reset();
+        }
         if (progress != nullptr)
             ++progress->done;
     });

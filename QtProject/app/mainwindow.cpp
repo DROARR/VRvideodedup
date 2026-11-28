@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "prefs.h"
+#include "scancontrol.h"
 #include "trimmedcopyfinder.h"
 #include <QElapsedTimer>
 #include <QProgressDialog>
@@ -203,8 +204,10 @@ void MainWindow::on_findDuplicates_clicked()
     {                                         //stop button. a lengthy search can thus be stopped.
         if (_videoDiscoveryWatcher.isRunning())
             _cancelVideoDiscovery = true;
-        else
+        else {
             _stopVideoProcessing = true;
+            ScanControl::requestStop(true); // also interrupts sound and keyframe reading inside running videos
+        }
         return;
     }
     if (_extensionList.isEmpty()) {
@@ -214,6 +217,7 @@ void MainWindow::on_findDuplicates_clicked()
     }
     ui->findDuplicates->setText(QStringLiteral("Stop"));
     _stopVideoProcessing = false;
+    ScanControl::requestStop(false);
 
     if (_videoList.count() == 0)
         this->shouldScan = true;
@@ -265,24 +269,45 @@ void MainWindow::findTrimmedCopies()
         _prefs._trimmedCopyMatches = nullptr;
         return;
     }
+    // After Stop the user wants the slow work over: compare the videos processed so far without this search.
+    if (ScanControl::stopRequested()) {
+        _prefs._trimmedCopyMatches = nullptr;
+        addStatusMessage(QStringLiteral("Skipped the search for trimmed, cut and remastered copies, as the scan was "
+                                        "stopped"));
+        return;
+    }
     addStatusMessage(QStringLiteral("\n[%1] Comparing soundtracks and picture timelines to find trimmed, cut and "
                                     "remastered copies...")
                          .arg(QTime::currentTime().toString()));
     TrimmedCopyFinder::Progress progress;
     QFuture<TrimmedCopyMatches> search = QtConcurrent::run(
         [this, &progress]() { return TrimmedCopyFinder::find(_videoList, _prefs, &progress); });
-    QProgressDialog dialog(QStringLiteral("Finding trimmed, cut and remastered copies"), QString(), 0, 1, this);
+    QProgressDialog dialog(QStringLiteral("Finding trimmed, cut and remastered copies"), QStringLiteral("Cancel"), 0,
+                           1, this);
     dialog.setWindowModality(Qt::WindowModal);
+    dialog.setMinimumDuration(0);
     while (!search.isFinished()) {
+        if (dialog.wasCanceled() && !ScanControl::stopRequested()) {
+            ScanControl::requestStop(true); // finishes pairs in progress quickly, starts no new ones
+            dialog.setLabelText(QStringLiteral("Cancelling..."));
+        }
         dialog.setMaximum(qMax(1, progress.total.load()));
-        dialog.setValue(progress.done.load());
+        dialog.setValue(qMin(progress.done.load(), dialog.maximum() - 1));
+        if (!ScanControl::stopRequested())
+            dialog.setLabelText(QStringLiteral("Finding trimmed, cut and remastered copies: checked %1 of %2 "
+                                               "possible pairs")
+                                    .arg(progress.done.load())
+                                    .arg(progress.total.load()));
         QApplication::processEvents();
         QThread::msleep(20);
     }
+    const bool cancelled = ScanControl::stopRequested();
+    ScanControl::requestStop(false);
     _prefs._trimmedCopyMatches = std::make_shared<const TrimmedCopyMatches>(search.result());
-    addStatusMessage(QStringLiteral("[%1] Found %2 pair(s) of trimmed, cut or remastered copies")
+    addStatusMessage(QStringLiteral("[%1] Found %2 pair(s) of trimmed, cut or remastered copies%3")
                          .arg(QTime::currentTime().toString())
-                         .arg(_prefs._trimmedCopyMatches->size()));
+                         .arg(_prefs._trimmedCopyMatches->size())
+                         .arg(cancelled ? QStringLiteral(" before the search was cancelled") : QString()));
 }
 
 void MainWindow::finishFindDuplicates()

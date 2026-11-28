@@ -3,6 +3,7 @@
 #include "audiofingerprint.h"
 #include "ffmpeg.h"
 #include "ffmpegfileinput.h"
+#include "scancontrol.h"
 #include "visualfingerprint.h"
 
 #include <QImage>
@@ -181,6 +182,10 @@ ExtractionResult extract(const QString& filePathName)
     // An index this short is not worth trusting (a few cue points, a broken index): read in order instead.
     const bool jumpToKeyframes = wanted.size() >= MIN_INDEXED_KEYFRAMES;
     for (size_t next = 0; jumpToKeyframes && next < wanted.size() && result.samples.size() < MAX_SAMPLES; ++next) {
+        if (ScanControl::stopRequested()) {
+            result.error = QStringLiteral("stopped by the user"); // an error, so a partial timeline is never cached
+            break;
+        }
         // Index times are decoding times, which run a little ahead of presentation times when frames are reordered;
         // seeking "at or before" exactly there can land on the previous keyframe. Aiming a bit past it, well under the
         // one second between wanted keyframes, lands on the one wanted.
@@ -210,6 +215,10 @@ ExtractionResult extract(const QString& filePathName)
     }
 
     while (!jumpToKeyframes && result.samples.size() < MAX_SAMPLES) {
+        if (ScanControl::stopRequested()) {
+            result.error = QStringLiteral("stopped by the user");
+            break;
+        }
         const int read = ffmpeg::av_read_frame(input.context(), packet);
         if (read == AVERROR_EOF)
             break;
@@ -287,7 +296,7 @@ std::vector<Sample> decodeRange(const QString& filePathName, int64_t fromMs, int
             done = done || ++decoded > MAX_RANGE_FRAMES;
         }
     };
-    while (!done) {
+    while (!done && !ScanControl::stopRequested()) {
         if (ffmpeg::av_read_frame(input.context(), packet) < 0)
             break;
         if (packet->stream_index == decoder.stream) {

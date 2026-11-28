@@ -5,6 +5,7 @@
 
 #include "../../../app/db.h"
 #include "../../../app/prefs.h"
+#include "../../../app/scancontrol.h"
 #include "../../../app/trimmedcopyfinder.h"
 #include "../../../app/video.h"
 #include "../../../app/visualtimeline.h"
@@ -55,6 +56,7 @@ class TestPictureCuts : public QObject
     void test_lookAlikeRoomIsRejectedFrameByFrame();
     void test_soundFixturesGainNoWrongPairs();
     void test_timelineIsCachedAndReused();
+    void test_stopInterruptsReadingAndSearch();
 
   private:
     std::shared_ptr<Video> processed(const QString& path, Prefs::USE_CACHE_OPTION cacheMode = Prefs::NO_CACHE,
@@ -268,6 +270,45 @@ void TestPictureCuts::test_timelineIsCachedAndReused()
     QVERIFY(Db::emptyAllDb(prefs));
     std::vector<VisualTimeline::Sample> afterEmpty;
     QVERIFY(!Db(cachePath).readVisualTimeline(path, afterEmpty));
+}
+
+// Stop must reach the minutes-long work inside one video, never leave a half-read timeline or soundtrack in the
+// cache as if it were complete, and keep the offset copy search from starting new pairs.
+void TestPictureCuts::test_stopInterruptsReadingAndSearch()
+{
+    QTemporaryDir cacheDir;
+    QVERIFY(cacheDir.isValid());
+    const QString cachePath = cacheDir.filePath(QStringLiteral("cache.db"));
+    const QString path = QDir(_root).filePath(QStringLiteral("picture-cuts/p-full.mp4"));
+
+    ScanControl::requestStop(true);
+    const VisualTimeline::ExtractionResult timeline = VisualTimeline::extract(path);
+    QVERIFY(timeline.samples.empty());
+    QVERIFY(!timeline.error.isEmpty());
+    const AudioFingerprint::ExtractionResult sound = AudioFingerprint::extractPeaks(path);
+    QVERIFY(!sound.error.isEmpty());
+
+    const auto stopped = processed(path, Prefs::WITH_CACHE, cachePath, true, true);
+    QVERIFY(stopped); // the video itself is still usable for ordinary matching
+    std::vector<VisualTimeline::Sample> cachedTimeline;
+    std::vector<uint32_t> cachedPeaks;
+    QVERIFY(!Db(cachePath).readVisualTimeline(path, cachedTimeline));
+    QVERIFY(!Db(cachePath).readAudioPeaks(path, cachedPeaks));
+    ScanControl::requestStop(false);
+
+    // With timelines read normally, a stopped search reports no pair it did not finish checking.
+    QVector<Video*> videos;
+    std::vector<std::shared_ptr<Video>> owners;
+    for (const QString& file : {QStringLiteral("p-full.mp4"), QStringLiteral("p-cut-reencoded.mp4")}) {
+        auto video = processed(QDir(_root).filePath(QStringLiteral("picture-cuts/") + file));
+        QVERIFY(video);
+        videos.append(video.get());
+        owners.push_back(std::move(video));
+    }
+    QCOMPARE(TrimmedCopyFinder::find(videos, Prefs()).size(), 1);
+    ScanControl::requestStop(true);
+    QCOMPARE(TrimmedCopyFinder::find(videos, Prefs()).size(), 0);
+    ScanControl::requestStop(false);
 }
 
 QTEST_MAIN(TestPictureCuts)
