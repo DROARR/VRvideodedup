@@ -903,7 +903,8 @@ void MainWindow::on_actionOpen_logs_folder_triggered()
     }
 
 #ifdef Q_OS_WIN
-    QProcess::startDetached("explorer", {"/select,", logsFolder.absolutePath()});
+    // Explorer only understands backslashes; given a forward slash path it silently opens a default folder.
+    QProcess::startDetached("explorer", {QDir::toNativeSeparators(logsFolder.absolutePath())});
 #elif defined(Q_OS_MACOS)
     QProcess::startDetached("open", QStringList() << logsFolder.absolutePath());
 #elif defined(Q_OS_LINUX)
