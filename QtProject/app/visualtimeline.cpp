@@ -18,8 +18,11 @@ namespace VisualTimeline
 namespace
 {
 constexpr int64_t MIN_SAMPLE_INTERVAL_MS = 1000; // at most one keyframe per second: enough to locate any clip
-constexpr size_t MAX_SAMPLES = 4 * 3600;         // ~4 hours of one sample per second
-constexpr int SAMPLE_EDGE = 64;                  // pHash only uses a 32x32 picture
+// A large 8K keyframe is ~3 MB, so a long video's timeline is capped: 360 keyframes still place a clip of a 30 minute
+// video to within ~5 s, which the frame by frame check refines, while reading hundreds of MB instead of gigabytes.
+constexpr int64_t MAX_SAMPLES_PER_VIDEO = 360;
+constexpr size_t MAX_SAMPLES = 4 * 3600; // ~4 hours of one sample per second
+constexpr int SAMPLE_EDGE = 64;          // pHash only uses a 32x32 picture
 constexpr int MAX_SKIPPED_CORRUPT_PACKETS = 500;
 constexpr int MAX_RANGE_FRAMES = 3000; // decodeRange safety net, ~100 s at 30 fps
 constexpr size_t MIN_INDEXED_KEYFRAMES = 3;
@@ -163,6 +166,8 @@ ExtractionResult extract(const QString& filePathName)
     // those, a fraction of the file, where reading packets in order reads all of it: with several large VR files
     // processed at once from one external drive, reading whole files twice (sound, then keyframes) made scans take
     // hours while the processor waited on the drive.
+    const int64_t durationMs = input.context()->duration > 0 ? input.context()->duration / 1000 : 0;
+    const int64_t sampleIntervalMs = std::max(MIN_SAMPLE_INTERVAL_MS, durationMs / MAX_SAMPLES_PER_VIDEO);
     std::vector<int64_t> wanted;
     {
         ffmpeg::AVStream* stream = input.context()->streams[decoder.stream];
@@ -173,7 +178,7 @@ ExtractionResult extract(const QString& filePathName)
             if (entry == nullptr || (entry->flags & AVINDEX_KEYFRAME) == 0)
                 continue;
             const int64_t ms = streamMs(entry->timestamp, decoder);
-            if (lastWantedMs == INT64_MIN || ms - lastWantedMs >= MIN_SAMPLE_INTERVAL_MS) {
+            if (lastWantedMs == INT64_MIN || ms - lastWantedMs >= sampleIntervalMs) {
                 wanted.push_back(entry->timestamp);
                 lastWantedMs = ms;
             }
@@ -231,7 +236,7 @@ ExtractionResult extract(const QString& filePathName)
         if (packet->stream_index == decoder.stream && (packet->flags & AV_PKT_FLAG_KEY) != 0) {
             const int64_t timestamp = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
             const int64_t ms = timestamp != AV_NOPTS_VALUE ? streamMs(timestamp, decoder) : lastSentMs;
-            if (timestamp == AV_NOPTS_VALUE || lastSentMs == INT64_MIN || ms - lastSentMs >= MIN_SAMPLE_INTERVAL_MS) {
+            if (timestamp == AV_NOPTS_VALUE || lastSentMs == INT64_MIN || ms - lastSentMs >= sampleIntervalMs) {
                 lastSentMs = ms;
                 if (ffmpeg::avcodec_send_packet(decoder.context, packet) < 0
                     && ++skippedCorruptPackets > MAX_SKIPPED_CORRUPT_PACKETS)

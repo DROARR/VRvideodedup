@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
 
 namespace AudioFingerprint
 {
@@ -33,6 +34,7 @@ const float MIN_LOG_MAGNITUDE = std::log(1.0F);
 const float LOG_ABOVE_MEDIAN = std::log(3.16F);
 constexpr uint32_t MAX_FRAME = (1U << 23) - 1; // peak packing limit, ~74 hours
 constexpr int MAX_SKIPPED_CORRUPT_PACKETS = 500;
+constexpr int64_t MIN_JUMPED_GAP_BYTES = 1024 * 1024; // twice the jumping read, so each jump skips real data
 
 constexpr int FANOUT = 3;           // landmarks per anchor peak: its first few neighbours ahead in time
 constexpr int MAX_LANDMARK_DT = 63; // frames, 6 bits
@@ -194,6 +196,32 @@ double streamSeconds(int64_t timestamp, ffmpeg::AVRational timeBase)
     return static_cast<double>(timestamp) * timeBase.num / timeBase.den;
 }
 
+// Jumping pays off when the video data between sound chunks is much larger than a read: the demuxer then seeks
+// over it. Measured from the index, which MP4 and most containers carry, before reading any media data.
+bool soundChunksFarApart(ffmpeg::AVFormatContext* format, int audioIndex)
+{
+    ffmpeg::AVStream* stream = format->streams[audioIndex];
+    const int entries = ffmpeg::avformat_index_get_entries_count(stream);
+    if (entries < 2)
+        return false;
+    std::vector<std::pair<int64_t, int>> chunks;
+    chunks.reserve(static_cast<size_t>(entries));
+    for (int i = 0; i < entries; ++i)
+        if (const ffmpeg::AVIndexEntry* entry = ffmpeg::avformat_index_get_entry(stream, i))
+            chunks.push_back({entry->pos, entry->size});
+    std::sort(chunks.begin(), chunks.end());
+    int64_t gaps = 0;
+    int64_t skipped = 0;
+    for (size_t i = 1; i < chunks.size(); ++i) {
+        const int64_t gap = chunks[i].first - (chunks[i - 1].first + chunks[i - 1].second);
+        if (gap > 0) {
+            ++gaps;
+            skipped += gap;
+        }
+    }
+    return gaps > 0 && skipped / gaps >= MIN_JUMPED_GAP_BYTES;
+}
+
 uint32_t mixHash(uint32_t hash)
 {
     hash ^= hash >> 16;
@@ -207,13 +235,26 @@ ExtractionResult extractPeaks(const QString& filePathName)
 {
     ExtractionResult result;
     ffmpeg::av_log_set_level(AV_LOG_FATAL);
-    FfmpegFileInput input(filePathName);
-    ffmpeg::AVFormatContext* formatContext = input.context();
+    // Opened for jumping first: its index tells whether sound comes in chunks far enough apart to jump between them.
+    auto input = std::make_unique<FfmpegFileInput>(filePathName, FfmpegFileInput::JUMPING_BUFFER_BYTES);
+    ffmpeg::AVFormatContext* formatContext = input->context();
     if (formatContext == nullptr) {
-        result.error = QStringLiteral("%1 to read its sound").arg(input.error());
+        result.error = QStringLiteral("%1 to read its sound").arg(input->error());
         return result;
     }
-    const int audioIndex = ffmpeg::av_find_best_stream(formatContext, ffmpeg::AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    int audioIndex = ffmpeg::av_find_best_stream(formatContext, ffmpeg::AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (audioIndex >= 0 && !soundChunksFarApart(formatContext, audioIndex)) {
+        // Sound between every frame: reading through with large reads is the fastest way to get it.
+        input = std::make_unique<FfmpegFileInput>(filePathName);
+        formatContext = input->context();
+        if (formatContext == nullptr) {
+            result.error = QStringLiteral("%1 to read its sound").arg(input->error());
+            return result;
+        }
+        audioIndex = ffmpeg::av_find_best_stream(formatContext, ffmpeg::AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    }
+    else if (audioIndex >= 0)
+        result.readWholeFile = false;
     if (audioIndex < 0)
         return result; // no soundtrack: not an error, the video simply cannot be matched by sound
     result.hasAudio = true;

@@ -42,6 +42,9 @@ struct ExtractionResult {
     bool hasAudio = false;
     std::vector<Peak> peaks; // sorted by frame, then bin
     QString error;           // decoding problem; peaks then hold what could be read before it
+    // Whether the file had to be read whole: when sound is stored between every video frame (as FFmpeg's MP4 muxer
+    // does) there is nothing to skip, so reading the sound costs reading the file. Logged to explain slow scans.
+    bool readWholeFile = true;
 };
 ExtractionResult extractPeaks(const QString& filePathName);
 

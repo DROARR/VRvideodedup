@@ -150,9 +150,12 @@ void Video::processAudio(const Db* cache)
     AudioFingerprint::ExtractionResult extraction = AudioFingerprint::extractPeaks(_filePathName);
     // Timings make slow scans diagnosable from the log: reading sound is bound by the drive, not the processor.
     if (_prefs.isVerbose())
-        Message::Get()->add(QStringLiteral("Read sound of %1 in %2 s")
+        Message::Get()->add(QStringLiteral("Read sound of %1 in %2 s (%3)")
                                 .arg(QDir::toNativeSeparators(_filePathName))
-                                .arg(QString::number(timer.elapsed() / 1000.0, 'f', 1)));
+                                .arg(QString::number(timer.elapsed() / 1000.0, 'f', 1))
+                                .arg(extraction.readWholeFile ? QStringLiteral("whole file read: sound is stored "
+                                                                               "between every frame")
+                                                              : QStringLiteral("jumped between sound chunks")));
     if (!extraction.error.isEmpty() && _prefs.isVerbose())
         Message::Get()->add(QStringLiteral("Sound of %1 could not be fully read, so it may be missed as a trimmed copy: %2")
                                 .arg(QDir::toNativeSeparators(_filePathName), extraction.error));
