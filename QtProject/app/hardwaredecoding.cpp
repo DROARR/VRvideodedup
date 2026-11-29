@@ -10,8 +10,8 @@ namespace
 // Measured on a VR library with an RTX 5090: a video read on the card took ~30 s against 60-115 s on the processor.
 // Two decoders left the card ~20% busy, eight ~33%, while video memory use stayed at 12-15% of 32 GB: each decoder
 // spends most of its time seeking and reading between keyframes, so many share the card's video engines well and
-// keyframe-only decoding needs little memory. So every video of a typical scan (half again as many as processor
-// threads) may use the card; the limit only guards against very wide machines. On a card with little memory Windows pages surfaces to
+// keyframe-only decoding needs little memory. So every video of a typical scan (one per processor thread) may use
+// the card; the limit only guards against very wide machines. On a card with little memory Windows pages surfaces to
 // system memory, which slows those decoders but stays correct, and a card that refuses one falls back to the
 // processor.
 constexpr int MAX_DECODERS_ON_CARD = 32;
@@ -135,7 +135,10 @@ const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFr
 {
     if (frame->hw_frames_ctx == nullptr)
         return frame;
-    ffmpeg::av_frame_unref(copy);
+    // The copy's memory is reused while pictures keep their size: allocating ~45 MB afresh for each 8K keyframe made
+    // the system zero that much memory hundreds of times per video.
+    if (copy->buf[0] != nullptr && (copy->width != frame->width || copy->height != frame->height))
+        ffmpeg::av_frame_unref(copy);
     if (ffmpeg::av_hwframe_transfer_data(copy, frame, 0) < 0)
         return nullptr;
     copy->width = frame->width;

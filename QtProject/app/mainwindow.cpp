@@ -443,22 +443,16 @@ void MainWindow::processVideos()
     };
     QVector<Processing> activeFutures;
 
-    // Videos get their own pool, with half again as many threads as cores. Why: with keyframes decoded on the graphics
-    // card, a video spends much of its time waiting on its drive and the card; on a scan of 8 hard disks, one video
-    // per core left the disks ~20%, the card ~30% and the processor ~60% busy. The pool is separate so the
-    // processor-bound work using the global pool (match searches) keeps one thread per core. It is static so videos
-    // still running when a stopped scan gives up on them keep a live pool.
-    static QThreadPool videoPool;
+    // Submit videos to QtConcurrent which uses global thread pool, by default threads set to number of cores.
+    // One video per core is kept on purpose: with keyframes decoded on the graphics card, half again as many videos on
+    // a scan of 8 hard disks drove the processor to 100% and made each video slower, without finishing more of them.
     int maxParallelTasks = QThreadPool::globalInstance()->maxThreadCount();
     if (maxParallelTasks <= 1) { // if set to 1, qt was probably unable to detect the number of cores
         maxParallelTasks = 4;
         addStatusMessage(QString("Warning: No ideal thread count found, using %1 threads.").arg(maxParallelTasks));
     }
-    else {
-        maxParallelTasks += maxParallelTasks / 2;
+    else
         addStatusMessage(QString("Using %1 threads for video processing.").arg(maxParallelTasks));
-    }
-    videoPool.setMaxThreadCount(maxParallelTasks);
     // maxParallelTasks = 1; // for local debugging if parallelism is causing issues
     const QStringList limitedDrives = queue.limitedDrives();
     if (!limitedDrives.isEmpty())
@@ -488,7 +482,7 @@ void MainWindow::processVideos()
             if (next.isEmpty())
                 break; // every drive with videos left is reading as many as it suits
             Video* video = new Video(_prefs, next);
-            activeFutures.append({QtConcurrent::run(&videoPool, [video]() { return video->process(); }), next});
+            activeFutures.append({QtConcurrent::run([video]() { return video->process(); }), next});
             started = true;
         }
         QApplication::processEvents();

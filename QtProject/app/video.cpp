@@ -176,13 +176,19 @@ void Video::processVisualTimeline(const Db* cache)
     QElapsedTimer timer;
     timer.start();
     VisualTimeline::ExtractionResult extraction = VisualTimeline::extract(_filePathName);
-    if (_prefs.isVerbose())
-        Message::Get()->add(QStringLiteral("Read %1 keyframes of %2 in %3 s on the %4")
+    if (_prefs.isVerbose()) {
+        const auto seconds = [](int64_t ns) { return QString::number(ns / 1e9, 'f', 1); };
+        const VisualTimeline::ExtractionResult::Times& times = extraction.times;
+        Message::Get()->add(QStringLiteral("Read %1 keyframes of %2 in %3 s on the %4 (reading %5 s, decoding %6 s, "
+                                           "copying back %7 s, shrinking %8 s)")
                                 .arg(extraction.samples.size())
                                 .arg(QDir::toNativeSeparators(_filePathName))
                                 .arg(QString::number(timer.elapsed() / 1000.0, 'f', 1))
                                 .arg(extraction.decodedOnCard ? QStringLiteral("graphics card")
-                                                              : QStringLiteral("processor")));
+                                                              : QStringLiteral("processor"))
+                                .arg(seconds(times.readingNs), seconds(times.decodingNs), seconds(times.copyingNs),
+                                     seconds(times.fingerprintingNs)));
+    }
     if (!extraction.error.isEmpty() && _prefs.isVerbose())
         Message::Get()->add(QStringLiteral("Picture timeline of %1 could not be fully read, so it may be missed as a cut "
                                            "copy: %2")

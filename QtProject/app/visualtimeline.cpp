@@ -7,6 +7,7 @@
 #include "scancontrol.h"
 #include "visualfingerprint.h"
 
+#include <QElapsedTimer>
 #include <QImage>
 
 #include <algorithm>
@@ -116,9 +117,13 @@ std::optional<uint64_t> framePhash(const ffmpeg::AVFrame* frame, ffmpeg::SwsCont
     const double scale = static_cast<double>(SAMPLE_EDGE) / std::max(frame->width, frame->height);
     const int width = std::max(1, static_cast<int>(std::lround(frame->width * scale)));
     const int height = std::max(1, static_cast<int>(std::lround(frame->height * scale)));
+    // Area averaging rather than bicubic: shrinking an 8K picture to 64 pixels cost ~16 ms bicubic against ~6 ms by
+    // area, ~340 times per video, once the decoding moved to the graphics card and left the processor the bottleneck.
+    // The two give fingerprints within a bit or two of each other (far under CLOSE_BITS), so timelines cached before
+    // the change still match new ones.
     scaler = ffmpeg::sws_getCachedContext(scaler, frame->width, frame->height,
                                           static_cast<ffmpeg::AVPixelFormat>(frame->format), width, height,
-                                          ffmpeg::AV_PIX_FMT_RGB24, ffmpeg::swsBicubic, nullptr, nullptr, nullptr);
+                                          ffmpeg::AV_PIX_FMT_RGB24, SWS_AREA, nullptr, nullptr, nullptr);
     if (scaler == nullptr)
         return std::nullopt;
     QImage picture(width, height, QImage::Format_RGB888);
@@ -132,6 +137,19 @@ std::optional<uint64_t> framePhash(const ffmpeg::AVFrame* frame, ffmpeg::SwsCont
     const auto crop = VisualFingerprintBuilder::unanimousBlackBarCrop({analysis});
     const QImage tile = VisualFingerprintBuilder::transformTile(picture, crop, FingerprintRotation::none);
     return VisualFingerprintBuilder::build(tile, true).phash;
+}
+
+// Adds the time `work` takes to `total`, for the per-stage times in the log.
+template <typename Work> auto timed(int64_t& totalNs, Work&& work)
+{
+    QElapsedTimer timer;
+    timer.start();
+    struct Add {
+        int64_t& total;
+        QElapsedTimer& timer;
+        ~Add() { total += timer.nsecsElapsed(); }
+    } add{totalNs, timer};
+    return work();
 }
 
 int similarity(uint64_t a, uint64_t b)
@@ -177,14 +195,17 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
     int skippedCorruptPackets = 0;
     int failedCopiesFromCard = 0;
 
+    ExtractionResult::Times& times = result.times;
     auto receiveFrames = [&]() {
-        while (ffmpeg::avcodec_receive_frame(decoder.context, frame) >= 0) {
+        while (timed(times.decodingNs, [&] { return ffmpeg::avcodec_receive_frame(decoder.context, frame); }) >= 0) {
             const int64_t timestamp = frameTimestamp(frame);
             if (timestamp != AV_NOPTS_VALUE) {
                 const int64_t ms = streamMs(timestamp, decoder);
                 result.decodedOnCard = result.decodedOnCard || frame->hw_frames_ctx != nullptr;
-                const ffmpeg::AVFrame* readable = readableFrame(frame, decoder);
-                const std::optional<uint64_t> phash = readable ? framePhash(readable, scaler) : std::nullopt;
+                const ffmpeg::AVFrame* readable = timed(times.copyingNs, [&] { return readableFrame(frame, decoder); });
+                const std::optional<uint64_t> phash =
+                    readable ? timed(times.fingerprintingNs, [&] { return framePhash(readable, scaler); })
+                             : std::nullopt;
                 if (readable == nullptr)
                     ++failedCopiesFromCard;
                 if (phash && ms >= 0 && ms <= UINT32_MAX && result.samples.size() < MAX_SAMPLES)
@@ -227,13 +248,16 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
         // seeking "at or before" exactly there can land on the previous keyframe. Aiming a bit past it, well under the
         // one second between wanted keyframes, lands on the one wanted.
         const int64_t aim = wanted[next] + JUMP_AIM_PAST_MS * decoder.timeBase.den / (1000LL * decoder.timeBase.num);
-        if (ffmpeg::av_seek_frame(input.context(), decoder.stream, aim, AVSEEK_FLAG_BACKWARD) < 0)
+        if (timed(times.readingNs,
+                  [&] { return ffmpeg::av_seek_frame(input.context(), decoder.stream, aim, AVSEEK_FLAG_BACKWARD); })
+            < 0)
             continue;
         for (int attempt = 0; attempt < MAX_PACKETS_AFTER_JUMP; ++attempt) {
-            if (ffmpeg::av_read_frame(input.context(), packet) < 0)
+            if (timed(times.readingNs, [&] { return ffmpeg::av_read_frame(input.context(), packet); }) < 0)
                 break;
             const bool keyframe = packet->stream_index == decoder.stream && (packet->flags & AV_PKT_FLAG_KEY) != 0;
-            if (keyframe && ffmpeg::avcodec_send_packet(decoder.context, packet) < 0
+            if (keyframe
+                && timed(times.decodingNs, [&] { return ffmpeg::avcodec_send_packet(decoder.context, packet); }) < 0
                 && ++skippedCorruptPackets > MAX_SKIPPED_CORRUPT_PACKETS)
                 result.error = QStringLiteral("too many corrupt picture packets");
             ffmpeg::av_packet_unref(packet);
@@ -241,7 +265,7 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
                 // Decoders hold frames back to reorder them; after a jump that would pair a picture with another
                 // keyframe's time. Draining makes this keyframe come out now, with its own time, and flushing
                 // readies the decoder for the next jump.
-                ffmpeg::avcodec_send_packet(decoder.context, nullptr);
+                timed(times.decodingNs, [&] { return ffmpeg::avcodec_send_packet(decoder.context, nullptr); });
                 receiveFrames();
                 ffmpeg::avcodec_flush_buffers(decoder.context);
                 break;
@@ -256,7 +280,7 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
             result.error = QStringLiteral("stopped by the user");
             break;
         }
-        const int read = ffmpeg::av_read_frame(input.context(), packet);
+        const int read = timed(times.readingNs, [&] { return ffmpeg::av_read_frame(input.context(), packet); });
         if (read == AVERROR_EOF)
             break;
         if (read < 0) {
@@ -270,7 +294,7 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
             const int64_t ms = timestamp != AV_NOPTS_VALUE ? streamMs(timestamp, decoder) : lastSentMs;
             if (timestamp == AV_NOPTS_VALUE || lastSentMs == INT64_MIN || ms - lastSentMs >= sampleIntervalMs) {
                 lastSentMs = ms;
-                if (ffmpeg::avcodec_send_packet(decoder.context, packet) < 0
+                if (timed(times.decodingNs, [&] { return ffmpeg::avcodec_send_packet(decoder.context, packet); }) < 0
                     && ++skippedCorruptPackets > MAX_SKIPPED_CORRUPT_PACKETS)
                 {
                     result.error = QStringLiteral("too many corrupt picture packets");

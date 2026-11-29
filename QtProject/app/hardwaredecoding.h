@@ -40,7 +40,7 @@ Slot tryAcquire();
 bool attach(ffmpeg::AVCodecContext* context, const ffmpeg::AVCodec* codec, const Slot& slot);
 
 // A frame decoded on the card copied to memory the scaler can read; the frame itself when it already is there.
-// Null if the copy failed. `copy` is reused between calls.
+// Null if the copy failed. `copy` and its memory are reused between calls.
 const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFrame* copy);
 
 // For the log: what decodes keyframes, e.g. "graphics card (d3d11va)" or "processor only".

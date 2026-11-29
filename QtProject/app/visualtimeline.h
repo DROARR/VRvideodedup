@@ -40,6 +40,13 @@ struct ExtractionResult {
     std::vector<Sample> samples; // sorted by time
     QString error;               // decoding problem; samples then hold what could be read before it
     bool decodedOnCard = false;  // pictures came off the graphics card (false when the processor redid the video)
+    // Where the time went, for the verbose log: what to speed up next.
+    struct Times {
+        int64_t readingNs = 0;        // jumping to and reading keyframes from the drive
+        int64_t decodingNs = 0;       // decoding them, on the card or the processor
+        int64_t copyingNs = 0;        // copying pictures decoded on the card back to the processor
+        int64_t fingerprintingNs = 0; // shrinking and fingerprinting them
+    } times;
 };
 ExtractionResult extract(const QString& filePathName, Decoding decoding = Decoding::cardWhenFree);
 
