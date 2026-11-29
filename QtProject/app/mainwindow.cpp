@@ -1,5 +1,10 @@
 #include "mainwindow.h"
+
+#include "hardwaredecoding.h"
 #include "prefs.h"
+#include "scancontrol.h"
+#include "trimmedcopyfinder.h"
+#include "videodiscovery.h"
 #include <QElapsedTimer>
 #include <QProgressDialog>
 #include <QPromise>
@@ -79,6 +84,8 @@ MainWindow::MainWindow() : ui(new Ui::MainWindow)
     if (this->_prefs.isVerbose())
         ui->verboseCheckbox->setCheckState(Qt::Checked);
     ui->detectRotatedCopiesCheckbox->setChecked(this->_prefs.detectRotatedCopies());
+    ui->detectTrimmedCopiesCheckbox->setChecked(this->_prefs.detectTrimmedCopies());
+    ui->detectCutCopiesByPictureCheckbox->setChecked(this->_prefs.detectCutCopiesByPicture());
     foreach (QString folder, this->_prefs.scanLocations()) {
         if (!folder.isEmpty())
             this->ui->directoryBox->insert(QStringLiteral("%1;").arg(QDir::toNativeSeparators(folder)));
@@ -200,8 +207,10 @@ void MainWindow::on_findDuplicates_clicked()
     {                                         //stop button. a lengthy search can thus be stopped.
         if (_videoDiscoveryWatcher.isRunning())
             _cancelVideoDiscovery = true;
-        else
+        else {
             _stopVideoProcessing = true;
+            ScanControl::requestStop(true); // also interrupts sound and keyframe reading inside running videos
+        }
         return;
     }
     if (_extensionList.isEmpty()) {
@@ -211,6 +220,7 @@ void MainWindow::on_findDuplicates_clicked()
     }
     ui->findDuplicates->setText(QStringLiteral("Stop"));
     _stopVideoProcessing = false;
+    ScanControl::requestStop(false);
 
     if (_videoList.count() == 0)
         this->shouldScan = true;
@@ -256,8 +266,68 @@ void MainWindow::on_findDuplicates_clicked()
     finishFindDuplicates();
 }
 
+void MainWindow::findTrimmedCopies()
+{
+    if ((!_prefs.detectTrimmedCopies() && !_prefs.detectCutCopiesByPicture()) || _videoList.count() < 2) {
+        _prefs._trimmedCopyMatches = nullptr;
+        return;
+    }
+    // After Stop the user wants the slow work over: compare the videos processed so far without this search.
+    if (ScanControl::stopRequested()) {
+        _prefs._trimmedCopyMatches = nullptr;
+        addStatusMessage(QStringLiteral("Skipped the search for trimmed, cut and remastered copies, as the scan was "
+                                        "stopped"));
+        return;
+    }
+    addStatusMessage(QStringLiteral("\n[%1] Comparing soundtracks and picture timelines to find trimmed, cut and "
+                                    "remastered copies...")
+                         .arg(QTime::currentTime().toString()));
+    TrimmedCopyFinder::Progress progress;
+    QFuture<TrimmedCopyMatches> search = QtConcurrent::run(
+        [this, &progress]() { return TrimmedCopyFinder::find(_videoList, _prefs, &progress); });
+    QProgressDialog dialog(QStringLiteral("Finding trimmed, cut and remastered copies"), QStringLiteral("Cancel"), 0,
+                           1, this);
+    dialog.setWindowModality(Qt::WindowModal);
+    dialog.setMinimumDuration(0);
+    while (!search.isFinished()) {
+        if (dialog.wasCanceled() && !ScanControl::stopRequested()) {
+            ScanControl::requestStop(true); // finishes pairs in progress quickly, starts no new ones
+            dialog.setLabelText(QStringLiteral("Cancelling..."));
+        }
+        dialog.setMaximum(qMax(1, progress.total.load()));
+        dialog.setValue(qMin(progress.done.load(), dialog.maximum() - 1));
+        if (!ScanControl::stopRequested())
+            dialog.setLabelText(QStringLiteral("Finding trimmed, cut and remastered copies: checked %1 of %2 "
+                                               "possible pairs\n(from keyframes: %3 copies, %4 look-alikes; %5 "
+                                               "checked frame by frame)")
+                                    .arg(progress.done.load())
+                                    .arg(progress.total.load())
+                                    .arg(progress.settledByKeyframes.load())
+                                    .arg(progress.rejectedByKeyframes.load())
+                                    .arg(progress.checkedFrameByFrame.load()));
+        QApplication::processEvents();
+        QThread::msleep(20);
+    }
+    const bool cancelled = ScanControl::stopRequested();
+    ScanControl::requestStop(false);
+    _prefs._trimmedCopyMatches = std::make_shared<const TrimmedCopyMatches>(search.result());
+    addStatusMessage(QStringLiteral("[%1] Found %2 pair(s) of trimmed, cut or remastered copies%3 (of %4 possible "
+                                    "pairs; by picture from keyframes %5 copies and %6 look-alikes, %7 checked frame "
+                                    "by frame)")
+                         .arg(QTime::currentTime().toString())
+                         .arg(_prefs._trimmedCopyMatches->size())
+                         .arg(cancelled ? QStringLiteral(" before the search was cancelled") : QString())
+                         .arg(progress.total.load())
+                         .arg(progress.settledByKeyframes.load())
+                         .arg(progress.rejectedByKeyframes.load())
+                         .arg(progress.checkedFrameByFrame.load()));
+}
+
 void MainWindow::finishFindDuplicates()
 {
+    // Reopened results keep the pairs found by their own scan.
+    if (this->shouldScan)
+        findTrimmedCopies();
     if (_videoList.count() > 1) {
         this->_comparison = new Comparison(this->_videoList, this->_prefs, this->geometry());
         this->_comparison->hide();
@@ -343,9 +413,14 @@ void MainWindow::processVideos()
         addStatusMessage(QStringLiteral("\nFound %1 video file(s):\n").arg(_prefs._numberOfVideos));
     else
         addStatusMessage(QStringLiteral("\nFound %1 cached video file(s):\n").arg(_prefs._numberOfVideos));
+    // Says whether the graphics card helps, the first thing to check when reading keyframes is slow.
+    if (_prefs.detectCutCopiesByPicture() && _prefs.useCacheOption() != Prefs::CACHE_ONLY)
+        addStatusMessage(QStringLiteral("Keyframes decode on: %1\n").arg(HardwareDecoding::description()));
     if (_prefs._numberOfVideos > 0) {
         ui->selectThumbnails->setDisabled(true);
         ui->detectRotatedCopiesCheckbox->setDisabled(true);
+        ui->detectTrimmedCopiesCheckbox->setDisabled(true);
+        ui->detectCutCopiesByPictureCheckbox->setDisabled(true);
         ui->processedFiles->setVisible(true);
         if (this->_prefs.useCacheOption() != Prefs::CACHE_ONLY)
             ui->processedFiles->setText(QStringLiteral("0/%1").arg(_prefs._numberOfVideos));
@@ -368,14 +443,19 @@ void MainWindow::processVideos()
         return;
     }
 
-    // Process videos using QtConcurrent
-    // for reproduceability and easier user experience, we want to process videos in alphabetical order
-    QStringList sortedVids = QStringList(_everyVideo.begin(), _everyVideo.end());
-    sortedVids.sort(Qt::CaseInsensitive);
+    // Videos go to QtConcurrent in the order ProcessingQueue hands them out: alphabetically within each drive, taking
+    // turns between drives, and only a couple at a time from spinning drives.
+    ProcessingQueue queue(QStringList(_everyVideo.begin(), _everyVideo.end()));
 
-    QVector<QFuture<Video::ProcessingResult>> activeFutures;
+    struct Processing {
+        QFuture<Video::ProcessingResult> future;
+        QString filePathName;
+    };
+    QVector<Processing> activeFutures;
 
-    // Submit videos to QtConcurrent which uses global thread pool, by default threads set to number of cores
+    // Submit videos to QtConcurrent which uses global thread pool, by default threads set to number of cores.
+    // One video per core is kept on purpose: with keyframes decoded on the graphics card, half again as many videos on
+    // a scan of 8 hard disks drove the processor to 100% and made each video slower, without finishing more of them.
     int maxParallelTasks = QThreadPool::globalInstance()->maxThreadCount();
     if (maxParallelTasks <= 1) { // if set to 1, qt was probably unable to detect the number of cores
         maxParallelTasks = 4;
@@ -384,36 +464,40 @@ void MainWindow::processVideos()
     else
         addStatusMessage(QString("Using %1 threads for video processing.").arg(maxParallelTasks));
     // maxParallelTasks = 1; // for local debugging if parallelism is causing issues
+    const QStringList limitedDrives = queue.limitedDrives();
+    if (!limitedDrives.isEmpty())
+        addStatusMessage(QStringLiteral("Spinning drives, read a few videos at a time: %1")
+                             .arg(limitedDrives.join(QStringLiteral(", "))));
 
-    for (auto& vidIter : sortedVids) {
-        // Wait if we have too many active tasks
-        while (activeFutures.size() >= 2 * maxParallelTasks)
-        { // double to schedule some tasks in advance so QT can immediately run them when a thread frees up
-            if (this->_stopVideoProcessing)
-                break;
-            // Check completed futures and process their results
-            for (int i = activeFutures.size() - 1; i >= 0; --i) { // reverse iteration as we remove in place from list
-                if (activeFutures[i].isFinished()) {
-                    Video::ProcessingResult result = activeFutures.takeAt(i).result();
-                    if (result.success)
-                        addVideo(result.video);
-                    else
-                        removeVideo(result.video, result.errorMsg);
-                }
+    auto collectFinished = [&]() {
+        for (int i = activeFutures.size() - 1; i >= 0; --i) { // reverse iteration as we remove in place from list
+            if (activeFutures[i].future.isFinished()) {
+                const Processing done = activeFutures.takeAt(i);
+                queue.finished(done.filePathName);
+                Video::ProcessingResult result = done.future.result();
+                if (result.success)
+                    addVideo(result.video);
+                else
+                    removeVideo(result.video, result.errorMsg);
             }
-            QApplication::processEvents();
-            QThread::msleep(10); // Small sleep to avoid busy-waiting
         }
+    };
 
-        if (this->_stopVideoProcessing)
-            break;
-
-        // Create video and submit for processing
-        Video* video = new Video(_prefs, vidIter);
-        QFuture<Video::ProcessingResult> future = QtConcurrent::run([video]() { return video->process(); });
-        activeFutures.append(future);
-
+    while (!queue.allTaken() && !this->_stopVideoProcessing) {
+        collectFinished();
+        bool started = false;
+        // double to schedule some tasks in advance so QT can immediately run them when a thread frees up
+        while (activeFutures.size() < 2 * maxParallelTasks) {
+            const QString next = queue.takeNext();
+            if (next.isEmpty())
+                break; // every drive with videos left is reading as many as it suits
+            Video* video = new Video(_prefs, next);
+            activeFutures.append({QtConcurrent::run([video]() { return video->process(); }), next});
+            started = true;
+        }
         QApplication::processEvents();
+        if (!started)
+            QThread::msleep(10); // Small sleep to avoid busy-waiting
     }
 
     // Wait for all remaining futures to complete
@@ -431,15 +515,7 @@ void MainWindow::processVideos()
             this->ui->findDuplicates->setDisabled(true);
         }
 
-        for (int i = activeFutures.size() - 1; i >= 0; --i) { // reverse iteration as we remove in place from list
-            if (activeFutures[i].isFinished()) {
-                Video::ProcessingResult result = activeFutures.takeAt(i).result();
-                if (result.success)
-                    addVideo(result.video);
-                else
-                    removeVideo(result.video, result.errorMsg);
-            }
-        }
+        collectFinished();
         progress.setValue(progress.maximum() - activeFutures.size());
         QApplication::processEvents();
         if (this->_stopVideoProcessing && timer.elapsed() > 60000) { // 60 seconds
@@ -455,6 +531,8 @@ void MainWindow::processVideos()
 
     ui->selectThumbnails->setDisabled(false);
     ui->detectRotatedCopiesCheckbox->setDisabled(false);
+    ui->detectTrimmedCopiesCheckbox->setDisabled(false);
+    ui->detectCutCopiesByPictureCheckbox->setDisabled(false);
     ui->processedFiles->setVisible(false);
     ui->progressBar->setVisible(false);
     ui->statusBar->setVisible(false);
@@ -583,6 +661,8 @@ void MainWindow::on_actionRestore_all_settings_triggered()
     on_actionRestore_simple_skip_of_error_videos_triggered();
     ui->verboseCheckbox->setCheckState(Qt::Unchecked);
     ui->detectRotatedCopiesCheckbox->setChecked(false);
+    ui->detectTrimmedCopiesCheckbox->setChecked(false);
+    ui->detectCutCopiesByPictureCheckbox->setChecked(false);
 
     this->ui->directoryBox->clear();
 
@@ -840,7 +920,8 @@ void MainWindow::on_actionOpen_logs_folder_triggered()
     }
 
 #ifdef Q_OS_WIN
-    QProcess::startDetached("explorer", {"/select,", logsFolder.absolutePath()});
+    // Explorer only understands backslashes; given a forward slash path it silently opens a default folder.
+    QProcess::startDetached("explorer", {QDir::toNativeSeparators(logsFolder.absolutePath())});
 #elif defined(Q_OS_MACOS)
     QProcess::startDetached("open", QStringList() << logsFolder.absolutePath());
 #elif defined(Q_OS_LINUX)

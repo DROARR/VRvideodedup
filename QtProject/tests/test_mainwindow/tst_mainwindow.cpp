@@ -31,6 +31,7 @@ class TestMainWindow : public QObject
     void test_videoExtensionsMatchRegardlessOfCase();
     void test_hiddenEntriesAreSkipped();
     void test_loadVideoExtensionFilters();
+    void test_processingTakesTurnsBetweenDrives();
     void test_emptyFolderScanLeavesNoSearchingMessage();
 
   private:
@@ -165,6 +166,55 @@ void TestMainWindow::test_hiddenEntriesAreSkipped()
     QVERIFY(!normal.isEmpty());
 
     QCOMPARE(discoveredVideosIn(_scanRoot->path()), QSet<QString>({normal}));
+}
+
+// Scanning several drives at once must not read one drive at a time: each drive's videos stay alphabetical, the
+// queue takes turns between drives so all of them are read at the same time, and a spinning drive never has more
+// videos read at once than its limit.
+void TestMainWindow::test_processingTakesTurnsBetweenDrives()
+{
+    const QStringList videos = {
+        QStringLiteral("B:/vr/b2.mp4"), QStringLiteral("A:/vr/a3.mp4"), QStringLiteral("A:/family/A1.mp4"),
+        QStringLiteral("B:/vr/b1.mp4"), QStringLiteral("A:/vr/a2.mp4"), QStringLiteral("C:/c1.mp4"),
+    };
+    const auto driveOf = [](const QString& path) { return path.left(3); };
+    const auto noLimit = [](const QString&) { return 0; };
+
+    ProcessingQueue unlimited(videos, driveOf, noLimit);
+    QStringList order;
+    for (QString next = unlimited.takeNext(); !next.isEmpty(); next = unlimited.takeNext())
+        order.append(next);
+    QCOMPARE(order, QStringList({QStringLiteral("A:/family/A1.mp4"), QStringLiteral("B:/vr/b1.mp4"),
+                                 QStringLiteral("C:/c1.mp4"), QStringLiteral("A:/vr/a2.mp4"),
+                                 QStringLiteral("B:/vr/b2.mp4"), QStringLiteral("A:/vr/a3.mp4")}));
+    QVERIFY(unlimited.allTaken());
+    QVERIFY(unlimited.limitedDrives().isEmpty());
+
+    // A: spins and may read one video at a time while other drives have videos: after its first, only theirs are
+    // handed out until it finishes.
+    const QStringList moreOnB = videos + QStringList({QStringLiteral("B:/vr/b3.mp4"), QStringLiteral("B:/vr/b4.mp4")});
+    ProcessingQueue limited(moreOnB, driveOf,
+                            [](const QString& drive) { return drive == QStringLiteral("A:/") ? 1 : 0; });
+    QCOMPARE(limited.limitedDrives().size(), 1);
+    QCOMPARE(limited.takeNext(), QStringLiteral("A:/family/A1.mp4"));
+    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b1.mp4"));
+    QCOMPARE(limited.takeNext(), QStringLiteral("C:/c1.mp4"));
+    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b2.mp4")); // A: is busy
+    limited.finished(QStringLiteral("A:/family/A1.mp4"));
+    QCOMPARE(limited.takeNext(), QStringLiteral("A:/vr/a2.mp4"));
+    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b3.mp4")); // A: is busy again
+    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b4.mp4"));
+    // Only A: has videos left now: its limit no longer holds, as it would only leave threads idle.
+    QCOMPARE(limited.takeNext(), QStringLiteral("A:/vr/a3.mp4"));
+    QVERIFY(limited.allTaken());
+    QCOMPARE(limited.takeNext(), QString());
+
+    // Real paths resolve to their drive, and asking whether it spins must not fail.
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    const QString root = storageRootOf(folder.filePath(QStringLiteral("x.mp4")));
+    QVERIFY(!root.isEmpty());
+    QVERIFY(maxVideosAtOnceOn(root) >= 0);
 }
 
 void TestMainWindow::test_loadVideoExtensionFilters()
