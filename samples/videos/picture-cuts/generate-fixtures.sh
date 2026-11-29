@@ -63,8 +63,7 @@ run_ffmpeg -i "$temporary_dir/parts.mkv" -f lavfi -i "$(tone 15 32)" -shortest $
     "$fixture_dir/p-two-parts.mp4"
 
 # Negatives.
-# Large pictures, for checking that decoding on the graphics card, where pictures this big are shrunk on the card
-# before being copied back, gives the processor's timeline. No sound; the lowest quality keeps it small.
+# Large pictures, for checking that decoding on the graphics card gives the processor's timeline for them too. No sound; the lowest quality keeps it small.
 run_ffmpeg -t 12 -i "$source" -vf "scale=2560:1440:flags=bicubic" -an -c:v libx264 -preset veryslow -crf 51 \
     -pix_fmt yuv420p -g 16 -movflags +faststart "$fixture_dir/large-frames.mp4"
 # The same kind of picture from another region: alike in style, different content.

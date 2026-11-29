@@ -148,13 +148,12 @@ void TestPictureCuts::test_timelineSamplesKeyframes()
 }
 
 // Decoding on the graphics card is only a speed-up: it must give the processor's timeline, keyframe for keyframe,
-// and the same frames when confirming. large-frames.mp4 is big enough to be shrunk on the card before being copied
-// back (see CardShrinker); p-full.mp4 is copied back whole. Machines without a usable card (CI) skip this; it runs on
-// real scan PCs.
+// and the same frames when confirming, for small pictures (p-full.mp4) and large ones (large-frames.mp4, 2560x1440).
+// Machines without a usable card (CI) skip this; it runs on real scan PCs.
 void TestPictureCuts::test_graphicsCardGivesTheProcessorsTimeline()
 {
-    // The card hands pictures back in another pixel layout (NV12), and large ones shrunk by its own scaler, so
-    // fingerprints may differ by a bit or two; a different picture would differ by far more than CLOSE_BITS.
+    // The card hands pictures back in another pixel layout (NV12), so fingerprints may differ by a bit or two; a
+    // different picture would differ by far more than CLOSE_BITS.
     constexpr int MAX_BITS_APART = 4;
     for (const QString& file : {QStringLiteral("large-frames.mp4"), QStringLiteral("p-full.mp4")}) {
         const QString path = QDir(_root).filePath(QStringLiteral("picture-cuts/") + file);

@@ -1,7 +1,7 @@
 #include "visualtimeline.h"
 
 #include "audiofingerprint.h"
-#include "cardshrinker.h"
+#include "carddiagnostics.h"
 #include "ffmpeg.h"
 #include "ffmpegfileinput.h"
 #include "hardwaredecoding.h"
@@ -58,12 +58,10 @@ struct Decoder {
     ffmpeg::AVRational timeBase{0, 1};
     int64_t start = 0;
     bool onCard = false;
-    ffmpeg::AVFrame* copy = nullptr;        // a frame decoded on the card, copied back for the scaler
-    std::unique_ptr<CardShrinker> shrinker; // shrinks frames on the card before copying them back, when it can
-    QString cardNote;                       // why a decoder meant for the card is not on it, for the log
+    ffmpeg::AVFrame* copy = nullptr; // a frame decoded on the card, copied back for the scaler
+    QString cardNote;                // why a decoder meant for the card is not on it, for the log
     ~Decoder()
     {
-        shrinker.reset(); // its views onto the decoder's surfaces go before the decoder
         ffmpeg::av_frame_free(&copy);
         ffmpeg::avcodec_free_context(&context); // before the slot is released, which frees the card's surfaces
     }
@@ -114,25 +112,21 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decodin
                 decoder.cardNote = QStringLiteral("the graphics card has no decoder for this format");
             decoder.slot = {}; // free the slot for a video the card can decode
         }
-        else {
+        else
             decoder.copy = ffmpeg::av_frame_alloc();
-            decoder.shrinker = std::make_unique<CardShrinker>();
-        }
     }
     if (ffmpeg::avcodec_open2(decoder.context, codec, nullptr) < 0)
         return QStringLiteral("could not open the decoder for its picture");
     return {};
 }
 
-// The decoded frame where the scaler can read it: shrunk on the card and copied back if decoded there, or copied back
-// whole when the card cannot shrink it. Null if copying failed.
+// The decoded frame where the scaler can read it: copied back whole from the card if decoded there. Null if copying
+// failed. Not shrunk on the card first: doing that with the card's video processor (D3D11) saved ~3 s per 8K video
+// but in long scans made Windows reset card connections ("device reset": a badly formed command), after which the
+// card refused videos and a scan froze; an hour of scanning without it had none of that.
 const ffmpeg::AVFrame* readableFrame(const ffmpeg::AVFrame* frame, const Decoder& decoder)
 {
-    if (decoder.copy == nullptr)
-        return frame;
-    if (const ffmpeg::AVFrame* shrunk = decoder.shrinker->shrink(frame))
-        return shrunk;
-    return HardwareDecoding::toSystemMemory(frame, decoder.copy);
+    return decoder.copy != nullptr ? HardwareDecoding::toSystemMemory(frame, decoder.copy) : frame;
 }
 
 int64_t streamMs(int64_t timestamp, const Decoder& decoder)
@@ -382,15 +376,12 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
     if (failedCopiesFromCard > 0 && result.error.isEmpty())
         result.error =
             QStringLiteral("could not copy %1 pictures back from the graphics card").arg(failedCopiesFromCard);
-    // What went wrong on the card, for the log: Windows removing the connection, or shrinking giving up.
+    // Windows removing the card connection, for the log.
     if (decoder.onCard) {
-        QStringList trouble;
-        const std::string removed = CardShrinker::removedReason(decoder.context->hw_device_ctx);
+        const std::string removed = removedCardConnectionReason(decoder.context->hw_device_ctx);
         if (!removed.empty())
-            trouble.append(QStringLiteral("connection removed by Windows: %1").arg(QString::fromStdString(removed)));
-        if (decoder.shrinker && decoder.shrinker->broken())
-            trouble.append(QString::fromStdString(CardShrinker::lastFailure()));
-        result.cardTrouble = trouble.join(QStringLiteral("; "));
+            result.cardTrouble =
+                QStringLiteral("connection removed by Windows: %1").arg(QString::fromStdString(removed));
     }
     ffmpeg::sws_freeContext(scaler);
     ffmpeg::av_frame_free(&frame);
