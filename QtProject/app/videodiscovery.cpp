@@ -9,6 +9,13 @@
 #include <QStorageInfo>
 #include <QTextStream>
 
+#ifdef Q_OS_WIN
+#include <QtCore/qt_windows.h>
+#include <winioctl.h>
+
+#include <string>
+#endif
+
 namespace
 {
 // Photos keeps a derivative and a thumbnail for every asset, so a real library holds hundreds of thousands of files
@@ -129,34 +136,89 @@ QString storageRootOf(const QString& filePathName)
     return storage.isValid() ? storage.rootPath() : QString();
 }
 
-QStringList processingOrder(const QStringList& videos, const std::function<QString(const QString&)>& driveOf)
+int maxVideosAtOnceOn(const QString& storageRoot)
+{
+    constexpr int MAX_VIDEOS_AT_ONCE_ON_SPINNING_DRIVE = 2;
+#ifdef Q_OS_WIN
+    // "A:/" -> "\\.\A:"; network shares and folders mounted without a letter are not checked.
+    if (storageRoot.size() < 2 || storageRoot[1] != QLatin1Char(':'))
+        return 0;
+    const std::wstring volume = L"\\\\.\\" + storageRoot.left(2).toStdWString();
+    // No access rights are needed to ask a volume about its device, so this works without administrator rights.
+    const HANDLE handle =
+        CreateFileW(volume.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return 0;
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceSeekPenaltyProperty;
+    query.QueryType = PropertyStandardQuery;
+    DEVICE_SEEK_PENALTY_DESCRIPTOR seekPenalty{};
+    DWORD returned = 0;
+    const bool answered = DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &seekPenalty,
+                                          sizeof(seekPenalty), &returned, nullptr)
+                          && returned >= sizeof(seekPenalty);
+    CloseHandle(handle);
+    return answered && seekPenalty.IncursSeekPenalty ? MAX_VIDEOS_AT_ONCE_ON_SPINNING_DRIVE : 0;
+#else
+    Q_UNUSED(storageRoot)
+    Q_UNUSED(MAX_VIDEOS_AT_ONCE_ON_SPINNING_DRIVE)
+    return 0;
+#endif
+}
+
+ProcessingQueue::ProcessingQueue(const QStringList& videos, const DriveOf& driveOf, const MaxAtOnceOn& maxAtOnceOn)
 {
     QStringList sorted = videos;
     sorted.sort(Qt::CaseInsensitive);
-
-    // One QStorageInfo lookup per folder rather than per video: a library holds tens of thousands of videos in far
-    // fewer folders.
-    QHash<QString, QString> driveOfFolder;
-    QStringList drives; // in order of first appearance, so the order stays alphabetical by drive too
-    QHash<QString, QStringList> videosOnDrive;
+    // One drive lookup per folder rather than per video: a library holds tens of thousands of videos in far fewer
+    // folders.
+    QHash<QString, int> driveOfFolder;
+    QHash<QString, int> driveOfRoot;
     for (const QString& video : sorted) {
         const QString folder = QFileInfo(video).path();
         auto known = driveOfFolder.constFind(folder);
-        if (known == driveOfFolder.constEnd())
-            known = driveOfFolder.insert(folder, driveOf(video));
-        QStringList& onDrive = videosOnDrive[*known];
-        if (onDrive.isEmpty())
-            drives.append(*known);
-        onDrive.append(video);
-    }
-
-    QStringList ordered;
-    ordered.reserve(sorted.size());
-    for (qsizetype turn = 0; ordered.size() < sorted.size(); ++turn)
-        for (const QString& drive : drives) {
-            const QStringList& onDrive = videosOnDrive[drive];
-            if (turn < onDrive.size())
-                ordered.append(onDrive[turn]);
+        if (known == driveOfFolder.constEnd()) {
+            const QString root = driveOf(video);
+            auto drive = driveOfRoot.constFind(root);
+            if (drive == driveOfRoot.constEnd()) {
+                drive = driveOfRoot.insert(root, static_cast<int>(_drives.size()));
+                _drives.append({root, {}, 0, 0, maxAtOnceOn(root)});
+            }
+            known = driveOfFolder.insert(folder, *drive);
         }
-    return ordered;
+        _drives[*known].videos.append(video);
+        _driveOfVideo.insert(video, *known);
+    }
+    _total = sorted.size();
+}
+
+QString ProcessingQueue::takeNext()
+{
+    for (qsizetype tried = 0; tried < _drives.size(); ++tried) {
+        Drive& drive = _drives[(_turn + tried) % _drives.size()];
+        if (drive.next == drive.videos.size() || (drive.maxAtOnce > 0 && drive.reading >= drive.maxAtOnce))
+            continue;
+        _turn = (_turn + tried + 1) % _drives.size();
+        ++drive.reading;
+        ++_taken;
+        return drive.videos[drive.next++];
+    }
+    return {};
+}
+
+void ProcessingQueue::finished(const QString& video)
+{
+    const auto drive = _driveOfVideo.constFind(video);
+    if (drive != _driveOfVideo.constEnd() && _drives[*drive].reading > 0)
+        --_drives[*drive].reading;
+}
+
+QStringList ProcessingQueue::limitedDrives() const
+{
+    QStringList limited;
+    for (const Drive& drive : _drives)
+        if (drive.maxAtOnce > 0)
+            limited.append(
+                QStringLiteral("%1 (%2 at a time)").arg(QDir::toNativeSeparators(drive.root)).arg(drive.maxAtOnce));
+    return limited;
 }

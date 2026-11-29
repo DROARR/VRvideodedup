@@ -433,11 +433,15 @@ void MainWindow::processVideos()
         return;
     }
 
-    // Process videos using QtConcurrent, alphabetically within each drive and taking turns between drives (see
-    // processingOrder).
-    const QStringList sortedVids = processingOrder(QStringList(_everyVideo.begin(), _everyVideo.end()));
+    // Videos go to QtConcurrent in the order ProcessingQueue hands them out: alphabetically within each drive, taking
+    // turns between drives, and only a couple at a time from spinning drives.
+    ProcessingQueue queue(QStringList(_everyVideo.begin(), _everyVideo.end()));
 
-    QVector<QFuture<Video::ProcessingResult>> activeFutures;
+    struct Processing {
+        QFuture<Video::ProcessingResult> future;
+        QString filePathName;
+    };
+    QVector<Processing> activeFutures;
 
     // Submit videos to QtConcurrent which uses global thread pool, by default threads set to number of cores
     int maxParallelTasks = QThreadPool::globalInstance()->maxThreadCount();
@@ -448,36 +452,40 @@ void MainWindow::processVideos()
     else
         addStatusMessage(QString("Using %1 threads for video processing.").arg(maxParallelTasks));
     // maxParallelTasks = 1; // for local debugging if parallelism is causing issues
+    const QStringList limitedDrives = queue.limitedDrives();
+    if (!limitedDrives.isEmpty())
+        addStatusMessage(QStringLiteral("Spinning drives, read a few videos at a time: %1")
+                             .arg(limitedDrives.join(QStringLiteral(", "))));
 
-    for (auto& vidIter : sortedVids) {
-        // Wait if we have too many active tasks
-        while (activeFutures.size() >= 2 * maxParallelTasks)
-        { // double to schedule some tasks in advance so QT can immediately run them when a thread frees up
-            if (this->_stopVideoProcessing)
-                break;
-            // Check completed futures and process their results
-            for (int i = activeFutures.size() - 1; i >= 0; --i) { // reverse iteration as we remove in place from list
-                if (activeFutures[i].isFinished()) {
-                    Video::ProcessingResult result = activeFutures.takeAt(i).result();
-                    if (result.success)
-                        addVideo(result.video);
-                    else
-                        removeVideo(result.video, result.errorMsg);
-                }
+    auto collectFinished = [&]() {
+        for (int i = activeFutures.size() - 1; i >= 0; --i) { // reverse iteration as we remove in place from list
+            if (activeFutures[i].future.isFinished()) {
+                const Processing done = activeFutures.takeAt(i);
+                queue.finished(done.filePathName);
+                Video::ProcessingResult result = done.future.result();
+                if (result.success)
+                    addVideo(result.video);
+                else
+                    removeVideo(result.video, result.errorMsg);
             }
-            QApplication::processEvents();
-            QThread::msleep(10); // Small sleep to avoid busy-waiting
         }
+    };
 
-        if (this->_stopVideoProcessing)
-            break;
-
-        // Create video and submit for processing
-        Video* video = new Video(_prefs, vidIter);
-        QFuture<Video::ProcessingResult> future = QtConcurrent::run([video]() { return video->process(); });
-        activeFutures.append(future);
-
+    while (!queue.allTaken() && !this->_stopVideoProcessing) {
+        collectFinished();
+        bool started = false;
+        // double to schedule some tasks in advance so QT can immediately run them when a thread frees up
+        while (activeFutures.size() < 2 * maxParallelTasks) {
+            const QString next = queue.takeNext();
+            if (next.isEmpty())
+                break; // every drive with videos left is reading as many as it suits
+            Video* video = new Video(_prefs, next);
+            activeFutures.append({QtConcurrent::run([video]() { return video->process(); }), next});
+            started = true;
+        }
         QApplication::processEvents();
+        if (!started)
+            QThread::msleep(10); // Small sleep to avoid busy-waiting
     }
 
     // Wait for all remaining futures to complete
@@ -495,15 +503,7 @@ void MainWindow::processVideos()
             this->ui->findDuplicates->setDisabled(true);
         }
 
-        for (int i = activeFutures.size() - 1; i >= 0; --i) { // reverse iteration as we remove in place from list
-            if (activeFutures[i].isFinished()) {
-                Video::ProcessingResult result = activeFutures.takeAt(i).result();
-                if (result.success)
-                    addVideo(result.video);
-                else
-                    removeVideo(result.video, result.errorMsg);
-            }
-        }
+        collectFinished();
         progress.setValue(progress.maximum() - activeFutures.size());
         QApplication::processEvents();
         if (this->_stopVideoProcessing && timer.elapsed() > 60000) { // 60 seconds
