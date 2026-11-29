@@ -40,6 +40,12 @@ constexpr int64_t MAX_SAMPLE_COVER_MS = 5000; // per side
 
 constexpr int BANDS = 4; // a close pair (<= CLOSE_BITS apart) usually agrees exactly on at least one 16-bit band
 constexpr size_t MAX_BAND_GROUP = 200;
+// A picture found in more videos than this is no evidence that two of them share footage: studio intros and logos,
+// and sets a studio films many videos in, recur across hundreds of a library's videos. A scan of ~11,000 VR videos
+// gave 14,702 candidate pairs, each confirmed by decoding stretches of both videos, which would have taken days.
+// The cost: a video with more copies than this in one scan has its copies found only through pictures they do not
+// share with the rest, which a real copy still has plenty of.
+constexpr int MAX_VIDEOS_SHARING_A_PICTURE = 16;
 constexpr int64_t CANDIDATE_BUCKET_MS = 2000;
 constexpr int MIN_CANDIDATE_VOTES = 3;
 
@@ -540,8 +546,7 @@ std::vector<std::pair<int, int>> candidatePairs(const std::vector<const std::vec
     // Works through one video at a time, against the videos after it. Why: collecting every close pair of samples
     // first held all of them in memory at once, which grows with the square of a library's look-alike footage: a scan
     // of ~11,000 VR videos (~3.7 million samples, many from the same studios and sets) ran a PC out of memory.
-    // Video by video, memory is bounded by one video's close pairs, and the result is the same: every pair is still
-    // found once, from its first video, and pairs come out in the same order.
+    // Video by video, memory is bounded by one video's close pairs: every pair is found once, from its first video.
     struct Entry {
         uint16_t band;
         int video;
@@ -581,28 +586,41 @@ std::vector<std::pair<int, int>> candidatePairs(const std::vector<const std::vec
     };
     std::vector<std::pair<int, int>> result;
     std::vector<ClosePair> close;
+    std::vector<ClosePair> closeToSample;
     std::vector<Vote> votes;
     for (int videoA = 0; videoA < static_cast<int>(samplesPerVideo.size()); ++videoA) {
         if (ScanControl::stopRequested())
             break;
         const std::vector<Sample>& samplesA = *samplesPerVideo[videoA];
         close.clear();
-        for (int band = 0; band < BANDS; ++band) {
-            const std::vector<Entry>& entries = entriesPerBand[band];
-            for (uint32_t indexA = 0; indexA < samplesA.size(); ++indexA) {
+        for (uint32_t indexA = 0; indexA < samplesA.size(); ++indexA) {
+            // Every sample of another video close to this one, earlier videos included, to tell a picture many videos
+            // share; only pairs with later videos are kept, each pair being found from its first video.
+            closeToSample.clear();
+            for (int band = 0; band < BANDS; ++band) {
+                const std::vector<Entry>& entries = entriesPerBand[band];
                 const uint16_t value = static_cast<uint16_t>(samplesA[indexA].phash >> (16 * band));
                 const auto group = std::equal_range(entries.begin(), entries.end(), Entry{value, 0, 0},
                                                     [](const Entry& l, const Entry& r) { return l.band < r.band; });
                 // A band value shared by very many samples is a dark or flat picture: no evidence of a copy.
                 if (static_cast<size_t>(group.second - group.first) > MAX_BAND_GROUP)
                     continue;
-                // Entries are sorted by video within the group: only later videos, each pair found from its first.
-                for (auto entry = std::upper_bound(group.first, group.second, Entry{value, videoA, UINT32_MAX});
-                     entry != group.second; ++entry)
-                    if (similarity(samplesA[indexA].phash, (*samplesPerVideo[entry->video])[entry->index].phash)
-                        >= 64 - CLOSE_BITS)
-                        close.push_back({entry->video, indexA, entry->index});
+                for (auto entry = group.first; entry != group.second; ++entry)
+                    if (entry->video != videoA
+                        && similarity(samplesA[indexA].phash, (*samplesPerVideo[entry->video])[entry->index].phash)
+                               >= 64 - CLOSE_BITS)
+                        closeToSample.push_back({entry->video, indexA, entry->index});
             }
+            std::sort(closeToSample.begin(), closeToSample.end());
+            int videosSharing = 0;
+            for (size_t i = 0; i < closeToSample.size(); ++i)
+                if (i == 0 || closeToSample[i].videoB != closeToSample[i - 1].videoB)
+                    ++videosSharing;
+            if (videosSharing > MAX_VIDEOS_SHARING_A_PICTURE)
+                continue;
+            for (const ClosePair& pair : closeToSample)
+                if (pair.videoB > videoA)
+                    close.push_back(pair);
         }
         std::sort(close.begin(), close.end());
         close.erase(std::unique(close.begin(), close.end()), close.end()); // a pair agreeing on two bands votes once

@@ -12,6 +12,7 @@
 
 #include <bit>
 #include <memory>
+#include <random>
 
 // End to end checks for finding clips cut from a longer video by picture, when their sound differs, on the
 // fixtures made by samples/videos/picture-cuts/generate-fixtures.sh.
@@ -54,6 +55,7 @@ class TestPictureCuts : public QObject
     void test_timelineIsNotReadWhenDisabled();
     void test_timelineSamplesKeyframes();
     void test_graphicsCardGivesTheProcessorsTimeline();
+    void test_picturesManyVideosShareAreNoEvidence();
     void test_cutsWithOtherSoundAreFound();
     void test_lookAlikeRoomIsRejectedFrameByFrame();
     void test_soundFixturesGainNoWrongPairs();
@@ -179,10 +181,42 @@ void TestPictureCuts::test_graphicsCardGivesTheProcessorsTimeline()
         QCOMPARE(cardFrames.size(), processorFrames.size());
         for (size_t i = 0; i < cardFrames.size(); ++i) {
             QCOMPARE(cardFrames[i].timeMs, processorFrames[i].timeMs);
-            QVERIFY2(std::popcount(cardFrames[i].phash ^ processorFrames[i].phash) <= MAX_BITS_APART,
-                     qPrintable(QStringLiteral("%1: frame at %2 ms looks different").arg(file).arg(cardFrames[i].timeMs)));
+            QVERIFY2(
+                std::popcount(cardFrames[i].phash ^ processorFrames[i].phash) <= MAX_BITS_APART,
+                qPrintable(QStringLiteral("%1: frame at %2 ms looks different").arg(file).arg(cardFrames[i].timeMs)));
         }
     }
+}
+
+// Studio intros, logos and recurring sets appear in hundreds of a library's videos: they must not make every two of
+// those videos a candidate, each costing a frame by frame check, while a real cut copy among them is still found.
+void TestPictureCuts::test_picturesManyVideosShareAreNoEvidence()
+{
+    std::mt19937_64 random(7);
+    std::vector<uint64_t> intro(6);
+    for (uint64_t& picture : intro)
+        picture = random();
+    // 30 videos open with the same intro, then show their own footage; the last one is cut from the first.
+    constexpr int VIDEOS = 30;
+    std::vector<std::vector<VisualTimeline::Sample>> timelines(VIDEOS);
+    for (std::vector<VisualTimeline::Sample>& timeline : timelines) {
+        for (uint32_t i = 0; i < intro.size(); ++i)
+            timeline.push_back({i * 2000, intro[i]});
+        for (uint32_t i = static_cast<uint32_t>(intro.size()); i < 120; ++i)
+            timeline.push_back({i * 2000, random()});
+    }
+    for (uint32_t i = 0; i < 40; ++i)
+        timelines[VIDEOS - 1][intro.size() + i].phash = timelines[0][60 + i].phash ^ (1ULL << (i % 64));
+
+    std::vector<const std::vector<VisualTimeline::Sample>*> pointers;
+    for (const auto& timeline : timelines)
+        pointers.push_back(&timeline);
+    const std::vector<std::pair<int, int>> candidates = VisualTimeline::candidatePairs(pointers);
+    QCOMPARE(candidates, (std::vector<std::pair<int, int>>{{0, VIDEOS - 1}}));
+
+    // Shared by a few videos only, the same pictures do count: two videos sharing a stretch are a candidate.
+    std::vector<const std::vector<VisualTimeline::Sample>*> few(pointers.begin() + 1, pointers.begin() + 3);
+    QCOMPARE(VisualTimeline::candidatePairs(few), (std::vector<std::pair<int, int>>{{0, 1}}));
 }
 
 // The whole path with sound matching off: every clip cut from p-full.mp4 has other sound than it, so any match
