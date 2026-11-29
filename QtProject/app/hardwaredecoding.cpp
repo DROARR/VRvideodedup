@@ -184,7 +184,8 @@ void Slot::release()
     _broken = false;
 }
 
-Slot::Slot(Slot&& other) noexcept : _held(other._held), _broken(other._broken), _connection(other._connection)
+Slot::Slot(Slot&& other) noexcept
+    : _held(other._held), _broken(other._broken), _noConnection(other._noConnection), _connection(other._connection)
 {
     other._held = false;
     other._broken = false;
@@ -198,6 +199,7 @@ Slot& Slot::operator=(Slot&& other) noexcept
         _held = other._held;
         _broken = other._broken;
         _connection = other._connection;
+        _noConnection = other._noConnection;
         other._held = false;
         other._broken = false;
         other._connection = nullptr;
@@ -218,8 +220,10 @@ Slot tryAcquire()
         }
     if (slot._held) {
         slot._connection = lendConnection();
-        if (slot._connection == nullptr)
+        if (slot._connection == nullptr) {
             slot.release();
+            slot._noConnection = true;
+        }
     }
     return slot;
 }
@@ -285,6 +289,13 @@ bool decodedOnCardBefore(const QString& format)
 {
     std::lock_guard lock(formatsMutex());
     return formatsDecodedOnCard().count(format) > 0;
+}
+
+int idleConnections()
+{
+    Pool& connections = pool();
+    std::lock_guard lock(connections.mutex);
+    return static_cast<int>(connections.idle.size());
 }
 
 int decodersInUse()

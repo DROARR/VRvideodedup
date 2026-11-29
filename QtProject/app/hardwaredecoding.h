@@ -30,6 +30,8 @@ class Slot
     explicit operator bool() const { return _held; }
     // The card failed on this slot's connection: it is closed rather than lent again.
     void markBroken() { _broken = true; }
+    // Empty because a new connection to the card could not be made, not because no place was free.
+    bool noConnection() const { return _noConnection; }
 
   private:
     friend Slot tryAcquire();
@@ -37,6 +39,7 @@ class Slot
     void release();
     bool _held = false;
     bool _broken = false;
+    bool _noConnection = false;
     ffmpeg::AVBufferRef* _connection = nullptr; // lent from the pool for as long as the slot is held
 };
 Slot tryAcquire();
@@ -61,6 +64,7 @@ QString takeCardMessage();
 void noteDecodedOnCard(const QString& format);
 bool decodedOnCardBefore(const QString& format);
 int decodersInUse();
+int idleConnections();
 int maxDecodersOnCard();
 } // namespace HardwareDecoding
 

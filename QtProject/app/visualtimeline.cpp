@@ -101,10 +101,15 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decodin
         decoder.slot = HardwareDecoding::tryAcquire();
         decoder.onCard = HardwareDecoding::attach(decoder.context, codec, decoder.slot);
         if (!decoder.onCard) {
-            if (!decoder.slot)
-                decoder.cardNote = QStringLiteral("no free place on the graphics card (%1 of %2 in use)")
+            if (decoder.slot.noConnection())
+                decoder.cardNote = QStringLiteral("no new connection to the graphics card could be made [FFmpeg: %1]")
+                                       .arg(HardwareDecoding::takeCardMessage());
+            else if (!decoder.slot)
+                decoder.cardNote = QStringLiteral("no free place on the graphics card (%1 of %2 in use, %3 idle "
+                                                  "connections)")
                                        .arg(HardwareDecoding::decodersInUse())
-                                       .arg(HardwareDecoding::maxDecodersOnCard());
+                                       .arg(HardwareDecoding::maxDecodersOnCard())
+                                       .arg(HardwareDecoding::idleConnections());
             else
                 decoder.cardNote = QStringLiteral("the graphics card has no decoder for this format");
             decoder.slot = {}; // free the slot for a video the card can decode
