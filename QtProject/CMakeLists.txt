@@ -123,6 +123,8 @@ set(PROJECT_SOURCES
     app/trimmedcopyfinder.h
     app/ffmpegfileinput.cpp
     app/ffmpegfileinput.h
+    app/cardshrinker.cpp
+    app/cardshrinker.h
     app/hardwaredecoding.cpp
     app/hardwaredecoding.h
     app/visualtimeline.cpp

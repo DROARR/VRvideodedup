@@ -144,35 +144,44 @@ void TestPictureCuts::test_timelineSamplesKeyframes()
 }
 
 // Decoding on the graphics card is only a speed-up: it must give the processor's timeline, keyframe for keyframe,
-// and the same frames when confirming. Machines without a usable card (CI) skip this; it runs on real scan PCs.
+// and the same frames when confirming. large-frames.mp4 is big enough to be shrunk on the card before being copied
+// back (see CardShrinker); p-full.mp4 is copied back whole. Machines without a usable card (CI) skip this; it runs on
+// real scan PCs.
 void TestPictureCuts::test_graphicsCardGivesTheProcessorsTimeline()
 {
-    const QString path = QDir(_root).filePath(QStringLiteral("picture-cuts/p-full.mp4"));
-    const VisualTimeline::ExtractionResult card = VisualTimeline::extract(path);
-    if (!card.decodedOnCard)
-        QSKIP("no graphics card decoder on this machine");
-    const VisualTimeline::ExtractionResult processor =
-        VisualTimeline::extract(path, VisualTimeline::Decoding::processorOnly);
-    QVERIFY2(card.error.isEmpty(), qPrintable(card.error));
-    QVERIFY(!processor.decodedOnCard);
-    QCOMPARE(card.samples.size(), processor.samples.size());
-    // The card hands pictures back in another pixel layout (NV12), so scaling may differ by a bit or two; a different
-    // picture would differ by far more than CLOSE_BITS.
+    // The card hands pictures back in another pixel layout (NV12), and large ones shrunk by its own scaler, so
+    // fingerprints may differ by a bit or two; a different picture would differ by far more than CLOSE_BITS.
     constexpr int MAX_BITS_APART = 4;
-    for (size_t i = 0; i < card.samples.size(); ++i) {
-        QCOMPARE(card.samples[i].timeMs, processor.samples[i].timeMs);
-        QVERIFY2(std::popcount(card.samples[i].phash ^ processor.samples[i].phash) <= MAX_BITS_APART,
-                 qPrintable(QStringLiteral("keyframe at %1 ms looks different").arg(card.samples[i].timeMs)));
-    }
+    for (const QString& file : {QStringLiteral("large-frames.mp4"), QStringLiteral("p-full.mp4")}) {
+        const QString path = QDir(_root).filePath(QStringLiteral("picture-cuts/") + file);
+        const VisualTimeline::ExtractionResult card = VisualTimeline::extract(path);
+        if (!card.decodedOnCard)
+            QSKIP("no graphics card decoder on this machine");
+        const VisualTimeline::ExtractionResult processor =
+            VisualTimeline::extract(path, VisualTimeline::Decoding::processorOnly);
+        QVERIFY2(card.error.isEmpty(), qPrintable(card.error));
+        QVERIFY(!processor.decodedOnCard);
+        QVERIFY2(processor.samples.size() >= 3, qPrintable(file));
+        QCOMPARE(card.samples.size(), processor.samples.size());
+        for (size_t i = 0; i < card.samples.size(); ++i) {
+            QCOMPARE(card.samples[i].timeMs, processor.samples[i].timeMs);
+            QVERIFY2(std::popcount(card.samples[i].phash ^ processor.samples[i].phash) <= MAX_BITS_APART,
+                     qPrintable(QStringLiteral("%1: keyframe at %2 ms looks different (%3 bits apart)")
+                                    .arg(file)
+                                    .arg(card.samples[i].timeMs)
+                                    .arg(std::popcount(card.samples[i].phash ^ processor.samples[i].phash))));
+        }
 
-    const std::vector<VisualTimeline::Sample> cardFrames = VisualTimeline::decodeRange(path, 20000, 21000);
-    const std::vector<VisualTimeline::Sample> processorFrames =
-        VisualTimeline::decodeRange(path, 20000, 21000, VisualTimeline::Decoding::processorOnly);
-    QVERIFY(!processorFrames.empty());
-    QCOMPARE(cardFrames.size(), processorFrames.size());
-    for (size_t i = 0; i < cardFrames.size(); ++i) {
-        QCOMPARE(cardFrames[i].timeMs, processorFrames[i].timeMs);
-        QVERIFY(std::popcount(cardFrames[i].phash ^ processorFrames[i].phash) <= MAX_BITS_APART);
+        const std::vector<VisualTimeline::Sample> cardFrames = VisualTimeline::decodeRange(path, 4000, 5000);
+        const std::vector<VisualTimeline::Sample> processorFrames =
+            VisualTimeline::decodeRange(path, 4000, 5000, VisualTimeline::Decoding::processorOnly);
+        QVERIFY2(!processorFrames.empty(), qPrintable(file));
+        QCOMPARE(cardFrames.size(), processorFrames.size());
+        for (size_t i = 0; i < cardFrames.size(); ++i) {
+            QCOMPARE(cardFrames[i].timeMs, processorFrames[i].timeMs);
+            QVERIFY2(std::popcount(cardFrames[i].phash ^ processorFrames[i].phash) <= MAX_BITS_APART,
+                     qPrintable(QStringLiteral("%1: frame at %2 ms looks different").arg(file).arg(cardFrames[i].timeMs)));
+        }
     }
 }
 

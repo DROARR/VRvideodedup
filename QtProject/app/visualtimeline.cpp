@@ -1,6 +1,7 @@
 #include "visualtimeline.h"
 
 #include "audiofingerprint.h"
+#include "cardshrinker.h"
 #include "ffmpeg.h"
 #include "ffmpegfileinput.h"
 #include "hardwaredecoding.h"
@@ -47,9 +48,11 @@ struct Decoder {
     ffmpeg::AVRational timeBase{0, 1};
     int64_t start = 0;
     bool onCard = false;
-    ffmpeg::AVFrame* copy = nullptr; // a frame decoded on the card, copied back for the scaler
+    ffmpeg::AVFrame* copy = nullptr;        // a frame decoded on the card, copied back for the scaler
+    std::unique_ptr<CardShrinker> shrinker; // shrinks frames on the card before copying them back, when it can
     ~Decoder()
     {
+        shrinker.reset(); // its views onto the decoder's surfaces go before the decoder
         ffmpeg::av_frame_free(&copy);
         ffmpeg::avcodec_free_context(&context); // before the slot is released, which frees the card's surfaces
     }
@@ -82,18 +85,25 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decodin
         decoder.onCard = HardwareDecoding::attach(decoder.context, codec, decoder.slot);
         if (!decoder.onCard)
             decoder.slot = {}; // free the slot for a video the card can decode
-        else
+        else {
             decoder.copy = ffmpeg::av_frame_alloc();
+            decoder.shrinker = std::make_unique<CardShrinker>();
+        }
     }
     if (ffmpeg::avcodec_open2(decoder.context, codec, nullptr) < 0)
         return QStringLiteral("could not open the decoder for its picture");
     return {};
 }
 
-// The decoded frame where the scaler can read it: copied back from the card if decoded there. Null if that failed.
+// The decoded frame where the scaler can read it: shrunk on the card and copied back if decoded there, or copied back
+// whole when the card cannot shrink it. Null if copying failed.
 const ffmpeg::AVFrame* readableFrame(const ffmpeg::AVFrame* frame, const Decoder& decoder)
 {
-    return decoder.copy != nullptr ? HardwareDecoding::toSystemMemory(frame, decoder.copy) : frame;
+    if (decoder.copy == nullptr)
+        return frame;
+    if (const ffmpeg::AVFrame* shrunk = decoder.shrinker->shrink(frame))
+        return shrunk;
+    return HardwareDecoding::toSystemMemory(frame, decoder.copy);
 }
 
 int64_t streamMs(int64_t timestamp, const Decoder& decoder)
