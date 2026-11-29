@@ -298,19 +298,25 @@ void MainWindow::findTrimmedCopies()
         dialog.setValue(qMin(progress.done.load(), dialog.maximum() - 1));
         if (!ScanControl::stopRequested())
             dialog.setLabelText(QStringLiteral("Finding trimmed, cut and remastered copies: checked %1 of %2 "
-                                               "possible pairs")
+                                               "possible pairs\n(%3 clear from keyframes, %4 checked frame by frame)")
                                     .arg(progress.done.load())
-                                    .arg(progress.total.load()));
+                                    .arg(progress.total.load())
+                                    .arg(progress.settledByKeyframes.load())
+                                    .arg(progress.checkedFrameByFrame.load()));
         QApplication::processEvents();
         QThread::msleep(20);
     }
     const bool cancelled = ScanControl::stopRequested();
     ScanControl::requestStop(false);
     _prefs._trimmedCopyMatches = std::make_shared<const TrimmedCopyMatches>(search.result());
-    addStatusMessage(QStringLiteral("[%1] Found %2 pair(s) of trimmed, cut or remastered copies%3")
+    addStatusMessage(QStringLiteral("[%1] Found %2 pair(s) of trimmed, cut or remastered copies%3 (of %4 possible "
+                                    "pairs; by picture %5 clear from keyframes, %6 checked frame by frame)")
                          .arg(QTime::currentTime().toString())
                          .arg(_prefs._trimmedCopyMatches->size())
-                         .arg(cancelled ? QStringLiteral(" before the search was cancelled") : QString()));
+                         .arg(cancelled ? QStringLiteral(" before the search was cancelled") : QString())
+                         .arg(progress.total.load())
+                         .arg(progress.settledByKeyframes.load())
+                         .arg(progress.checkedFrameByFrame.load()));
 }
 
 void MainWindow::finishFindDuplicates()

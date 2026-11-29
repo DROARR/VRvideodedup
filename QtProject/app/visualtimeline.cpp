@@ -87,6 +87,12 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decodin
         // A scan already processes one video per core: one decoding thread each avoids oversubscribing them.
         decoder.context->thread_count = 1;
     }
+    else {
+        // Frame by frame checks run one pair per core too. FFmpeg's default of a thread per core for each decoder
+        // ran 16 checks x 16 threads, each thread holding its own 8K frames: the processor at 100% and ~30 GB of
+        // memory for a scan's final matching.
+        decoder.context->thread_count = 2;
+    }
     if (decoding == Decoding::cardWhenFree) {
         decoder.slot = HardwareDecoding::tryAcquire();
         decoder.onCard = HardwareDecoding::attach(decoder.context, codec, decoder.slot);
@@ -503,11 +509,16 @@ Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int6
                     found->second = &matches[m];
             }
             std::vector<int64_t> offsets;
+            std::vector<int> bitsApart;
             result.matchedSampleTimesMs.clear();
             for (const auto& [time, match] : best) {
                 offsets.push_back(match->offset);
+                bitsApart.push_back(64 - match->similarity);
                 result.matchedSampleTimesMs.push_back(time);
             }
+            std::nth_element(bitsApart.begin(), bitsApart.begin() + static_cast<std::ptrdiff_t>(bitsApart.size() / 2),
+                             bitsApart.end());
+            result.medianBitsApart = bitsApart[bitsApart.size() / 2];
             std::sort(result.matchedSampleTimesMs.begin(), result.matchedSampleTimesMs.end());
             std::nth_element(offsets.begin(), offsets.begin() + static_cast<std::ptrdiff_t>(offsets.size() / 2),
                              offsets.end());
@@ -516,6 +527,12 @@ Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int6
     }
     if (strongest == 0)
         return result;
+    {
+        std::set<uint32_t> lookingAlike;
+        for (const Match& match : matches)
+            lookingAlike.insert(match.bTime);
+        result.samplesLookingAlike = static_cast<int>(lookingAlike.size());
+    }
 
     std::sort(coveredIntervals.begin(), coveredIntervals.end());
     int64_t covered = 0;

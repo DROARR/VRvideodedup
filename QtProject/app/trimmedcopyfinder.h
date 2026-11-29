@@ -48,6 +48,8 @@ constexpr int MIN_PICTURE_SIMILARITY = 56;
 struct Progress {
     std::atomic<int> done{0};
     std::atomic<int> total{0};
+    std::atomic<int> settledByKeyframes{0}; // picture pairs matched from their keyframes alone (settledByKeyframes())
+    std::atomic<int> checkedFrameByFrame{0};
 };
 
 // Picture timeline alignments are confirmed frame by frame: at least two of three aligned keyframes of the shorter
@@ -66,6 +68,15 @@ TrimmedCopyMatches find(const QVector<Video*>& videos, const Prefs& prefs, Progr
 // agree (and at most one does not), none otherwise.
 std::optional<int> confirmPictures(const Video& first, const Video& second,
                                    const AudioFingerprint::Alignment& alignment, const Prefs& prefs);
+
+// A picture timeline alignment decisive on its own: many keyframes of the clip nearly identical to the longer video's,
+// at one offset. Why: confirming each alignment frame by frame decodes up to a few thousand frames of both videos,
+// and a scan of ~11,000 VR videos had ~10,000 to confirm, days of work. That check exists for pictures that look
+// alike without being one moment (one room filmed in two scenes by a fixed camera), which match by many more bits
+// apart: in the fixtures, copies median 0-6 bits apart, two scenes of one set 9. Only alignments beyond doubt skip it.
+constexpr int MIN_DECISIVE_KEYFRAMES = 12;
+constexpr int MAX_DECISIVE_MEDIAN_BITS_APART = 3;
+std::optional<TrimmedCopyMatch> settledByKeyframes(const VisualTimeline::Alignment& alignment);
 
 // The frame by frame check of a picture timeline alignment (first = longer video, second = the clip): the refined,
 // frame exact match when it holds, none otherwise.

@@ -56,6 +56,7 @@ class TestPictureCuts : public QObject
     void test_timelineSamplesKeyframes();
     void test_graphicsCardGivesTheProcessorsTimeline();
     void test_picturesManyVideosShareAreNoEvidence();
+    void test_onlyDecisiveKeyframesSkipTheFrameByFrameCheck();
     void test_cutsWithOtherSoundAreFound();
     void test_lookAlikeRoomIsRejectedFrameByFrame();
     void test_soundFixturesGainNoWrongPairs();
@@ -217,6 +218,53 @@ void TestPictureCuts::test_picturesManyVideosShareAreNoEvidence()
     // Shared by a few videos only, the same pictures do count: two videos sharing a stretch are a candidate.
     std::vector<const std::vector<VisualTimeline::Sample>*> few(pointers.begin() + 1, pointers.begin() + 3);
     QCOMPARE(VisualTimeline::candidatePairs(few), (std::vector<std::pair<int, int>>{{0, 1}}));
+}
+
+// Many keyframes nearly identical at one offset settle a pair without decoding it again; anything less certain, such as
+// a set filmed twice by a fixed camera (which looks alike at one offset too), must still be checked frame by frame.
+void TestPictureCuts::test_onlyDecisiveKeyframesSkipTheFrameByFrameCheck()
+{
+    std::mt19937_64 random(11);
+    std::vector<VisualTimeline::Sample> longer;
+    for (uint32_t i = 0; i < 300; ++i)
+        longer.push_back({i * 2000, random()});
+    // A clip of 40 keyframes cut at 100 s, each picture a bit or two off, as after re-encoding.
+    auto clipOf = [&](int keyframes, int bitsChanged) {
+        std::vector<VisualTimeline::Sample> clip;
+        for (uint32_t i = 0; i < static_cast<uint32_t>(keyframes); ++i) {
+            uint64_t picture = longer[50 + i].phash;
+            for (int bit = 0; bit < bitsChanged; ++bit)
+                picture ^= 1ULL << ((i * 7 + static_cast<uint32_t>(bit) * 13) % 64);
+            clip.push_back({i * 2000, picture});
+        }
+        return clip;
+    };
+    const int64_t longerMs = 600000;
+
+    const std::vector<VisualTimeline::Sample> copy = clipOf(40, 2);
+    const VisualTimeline::Alignment copyAlignment = VisualTimeline::align(longer, copy, longerMs, 80000);
+    QVERIFY(copyAlignment.aligned);
+    const std::optional<TrimmedCopyMatch> settled = TrimmedCopyFinder::settledByKeyframes(copyAlignment);
+    QVERIFY(settled.has_value());
+    QVERIFY(qAbs(settled->offsetMs - 100000) <= 2000);
+    QVERIFY(settled->byPicture);
+
+    // As many keyframes, but as far apart as two scenes of one set: frame by frame it goes.
+    const VisualTimeline::Alignment lookAlike = VisualTimeline::align(longer, clipOf(40, 8), longerMs, 80000);
+    QVERIFY(lookAlike.aligned);
+    QVERIFY(!TrimmedCopyFinder::settledByKeyframes(lookAlike).has_value());
+
+    // Nearly identical, but too few keyframes to be beyond doubt.
+    const VisualTimeline::Alignment brief = VisualTimeline::align(longer, clipOf(8, 1), longerMs, 16000);
+    QVERIFY(brief.aligned);
+    QVERIFY(!TrimmedCopyFinder::settledByKeyframes(brief).has_value());
+
+    // The fixtures' two scenes of one set never settle from keyframes.
+    const QString first = QDir(_root).filePath(QStringLiteral("picture-cuts/n-same-set-other-action.mp4"));
+    const QString second = QDir(_root).filePath(QStringLiteral("picture-cuts/n-same-set-another-action.mp4"));
+    const auto a = VisualTimeline::extract(first, VisualTimeline::Decoding::processorOnly).samples;
+    const auto b = VisualTimeline::extract(second, VisualTimeline::Decoding::processorOnly).samples;
+    QVERIFY(!TrimmedCopyFinder::settledByKeyframes(VisualTimeline::align(a, b, 60000, 60000)).has_value());
 }
 
 // The whole path with sound matching off: every clip cut from p-full.mp4 has other sound than it, so any match

@@ -107,6 +107,23 @@ std::optional<int> TrimmedCopyFinder::confirmPictures(const Video& first, const 
     return confirmWithCaptureCopies(*firstCapture, *secondCapture, alignment);
 }
 
+std::optional<TrimmedCopyMatch> TrimmedCopyFinder::settledByKeyframes(const VisualTimeline::Alignment& alignment)
+{
+    const int supporting = static_cast<int>(alignment.matchedSampleTimesMs.size());
+    // Nearly all of the clip's looking-alike keyframes must support the one offset: two scenes of one set look alike
+    // at scattered offsets too.
+    if (!alignment.aligned || supporting < MIN_DECISIVE_KEYFRAMES
+        || alignment.medianBitsApart > MAX_DECISIVE_MEDIAN_BITS_APART
+        || supporting * 5 < alignment.samplesLookingAlike * 4)
+        return std::nullopt;
+    TrimmedCopyMatch match;
+    match.offsetMs = alignment.offsetMs; // from keyframes: within a keyframe spacing, not frame exact
+    match.overlapMs = alignment.overlapMs;
+    match.pictureSimilarity = 64 - alignment.medianBitsApart;
+    match.byPicture = true;
+    return match;
+}
+
 std::optional<TrimmedCopyMatch> TrimmedCopyFinder::confirmTimeline(const QString& first, const QString& second,
                                                                    const VisualTimeline::Alignment& alignment)
 {
@@ -292,10 +309,19 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
         const VisualTimeline::Alignment alignment =
             VisualTimeline::align(longer.visualTimeline, shorter.visualTimeline, longer.duration, shorter.duration);
         if (alignment.aligned) {
-            candidate.match = confirmTimeline(longer._filePathName, shorter._filePathName, alignment);
-            // A confirmation cut short by Stop decoded too few frames to be trusted.
-            if (ScanControl::stopRequested())
-                candidate.match.reset();
+            candidate.match = settledByKeyframes(alignment);
+            if (candidate.match) {
+                if (progress != nullptr)
+                    ++progress->settledByKeyframes;
+            }
+            else {
+                if (progress != nullptr)
+                    ++progress->checkedFrameByFrame;
+                candidate.match = confirmTimeline(longer._filePathName, shorter._filePathName, alignment);
+                // A confirmation cut short by Stop decoded too few frames to be trusted.
+                if (ScanControl::stopRequested())
+                    candidate.match.reset();
+            }
         }
         if (progress != nullptr)
             ++progress->done;

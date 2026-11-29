@@ -61,6 +61,10 @@ struct Alignment {
     int64_t toleranceMs = 0; // how far the true offset may be from the estimate
     int64_t overlapMs = 0;   // time of b found in a
     std::vector<uint32_t> matchedSampleTimesMs; // b samples supporting the offset, to confirm against
+    // How decisive the keyframes are on their own (see TrimmedCopyFinder): of b's samples looking like any of a's,
+    // how many support the offset, and how far apart those are at the median.
+    int samplesLookingAlike = 0;
+    int medianBitsApart = 64;
 };
 Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int64_t aDurationMs, int64_t bDurationMs);
 
