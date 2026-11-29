@@ -30,8 +30,8 @@ template <typename T> void release(T*& object)
     object = nullptr;
 }
 
-// The device's immediate context is shared by every decoder on the card: FFmpeg's lock keeps them from using it at
-// the same time.
+// The connection's immediate context is shared by every decoder on it, and FFmpeg uses it from its own calls:
+// FFmpeg's lock keeps them from using it at the same time.
 class DeviceLock
 {
   public:

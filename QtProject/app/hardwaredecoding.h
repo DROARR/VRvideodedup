@@ -11,9 +11,9 @@
 // processor at 85-90% while the graphics card's video decoder, built for exactly this, sat idle. FFmpeg's Windows
 // build already includes D3D11VA (VideoToolbox on macOS), so no new dependency is needed.
 //
-// Only a few decoders run on the card at once: an 8K decoder holds several hundred MB of video memory. Videos that
-// find no free slot decode on the processor meanwhile, so card and processor work side by side. Anything the card
-// cannot do (a codec, a size, a failure mid-file) falls back to the processor, which always works.
+// Each processing thread decodes over a connection of its own (see ThreadDevice in the .cpp), and a limited number
+// of decoders run on the card at once; videos that find no free place decode on the processor meanwhile. Anything
+// the card cannot do (a codec, a size, a failure mid-file) falls back to the processor, which always works.
 namespace HardwareDecoding
 {
 // A slot on the card for one decoder, released when this goes out of scope. Empty when none is free or the card
@@ -46,8 +46,8 @@ const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFr
 // For the log: what decodes keyframes, e.g. "graphics card (d3d11va)" or "processor only".
 QString description();
 
-// Whether a video meant for the card was decoded there. Several in a row that were not make a new connection to the
-// card (see FAILURES_BEFORE_RECONNECTING in the .cpp).
+// Whether a video meant for the card was decoded there, on this thread. Failures in a row make this thread a new
+// connection to the card (see FAILURES_BEFORE_RECONNECTING and ThreadDevice in the .cpp).
 void reportOutcome(bool decodedOnCard);
 
 // FFmpeg's first error (or warning) on this thread since the last clear, which says why the card refused or failed.
@@ -60,7 +60,6 @@ void noteDecodedOnCard(const QString& format);
 bool decodedOnCardBefore(const QString& format);
 int decodersInUse();
 int maxDecodersOnCard();
-int reconnectionCount();
 } // namespace HardwareDecoding
 
 #endif // HARDWAREDECODING_H
