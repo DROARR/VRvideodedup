@@ -31,7 +31,8 @@ QString storageRootOf(const QString& filePathName);
 
 // How many videos may be read from a drive at once; 0 for no limit beyond the scan's threads.
 // Why: a spinning disk moves its head between every file being read, so many videos read from one at once mostly wait
-// on head movement; two at a time keep it reading while the other's pictures are processed. Solid state drives have
+// on head movement; three at a time keep it reading while the others' pictures are processed (measured on 8 USB
+// hard disks scanned together: two at a time left each disk only ~20% busy). Solid state drives have
 // no head and serve many reads at once well, so they are not limited. Only Windows tells which drives spin; elsewhere
 // no drive is limited.
 int maxVideosAtOnceOn(const QString& storageRoot);

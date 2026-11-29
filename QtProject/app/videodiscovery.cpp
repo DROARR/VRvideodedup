@@ -138,7 +138,7 @@ QString storageRootOf(const QString& filePathName)
 
 int maxVideosAtOnceOn(const QString& storageRoot)
 {
-    constexpr int MAX_VIDEOS_AT_ONCE_ON_SPINNING_DRIVE = 2;
+    constexpr int MAX_VIDEOS_AT_ONCE_ON_SPINNING_DRIVE = 3;
 #ifdef Q_OS_WIN
     // "A:/" -> "\\.\A:"; network shares and folders mounted without a letter are not checked.
     if (storageRoot.size() < 2 || storageRoot[1] != QLatin1Char(':'))
