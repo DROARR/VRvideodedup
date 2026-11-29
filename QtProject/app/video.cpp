@@ -185,7 +185,9 @@ void Video::processVisualTimeline(const Db* cache)
                                 .arg(QDir::toNativeSeparators(_filePathName))
                                 .arg(QString::number(timer.elapsed() / 1000.0, 'f', 1))
                                 .arg(extraction.decodedOnCard ? QStringLiteral("graphics card")
-                                                              : QStringLiteral("processor"))
+                                     : extraction.cardNote.isEmpty()
+                                         ? QStringLiteral("processor")
+                                         : QStringLiteral("processor, as %1").arg(extraction.cardNote))
                                 .arg(seconds(times.readingNs), seconds(times.decodingNs), seconds(times.copyingNs),
                                      seconds(times.fingerprintingNs), extraction.pictureFormat));
     }

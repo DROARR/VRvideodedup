@@ -45,6 +45,13 @@ const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFr
 
 // For the log: what decodes keyframes, e.g. "graphics card (d3d11va)" or "processor only".
 QString description();
+
+// Whether a video meant for the card was decoded there. Several in a row that were not make a new connection to the
+// card (see FAILURES_BEFORE_RECONNECTING in the .cpp).
+void reportOutcome(bool decodedOnCard);
+int decodersInUse();
+int maxDecodersOnCard();
+int reconnectionCount();
 } // namespace HardwareDecoding
 
 #endif // HARDWAREDECODING_H

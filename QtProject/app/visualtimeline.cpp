@@ -60,6 +60,7 @@ struct Decoder {
     bool onCard = false;
     ffmpeg::AVFrame* copy = nullptr;        // a frame decoded on the card, copied back for the scaler
     std::unique_ptr<CardShrinker> shrinker; // shrinks frames on the card before copying them back, when it can
+    QString cardNote;                       // why a decoder meant for the card is not on it, for the log
     ~Decoder()
     {
         shrinker.reset(); // its views onto the decoder's surfaces go before the decoder
@@ -99,8 +100,15 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decodin
     if (decoding == Decoding::cardWhenFree) {
         decoder.slot = HardwareDecoding::tryAcquire();
         decoder.onCard = HardwareDecoding::attach(decoder.context, codec, decoder.slot);
-        if (!decoder.onCard)
+        if (!decoder.onCard) {
+            if (!decoder.slot)
+                decoder.cardNote = QStringLiteral("no free place on the graphics card (%1 of %2 in use)")
+                                       .arg(HardwareDecoding::decodersInUse())
+                                       .arg(HardwareDecoding::maxDecodersOnCard());
+            else
+                decoder.cardNote = QStringLiteral("the graphics card has no decoder for this format");
             decoder.slot = {}; // free the slot for a video the card can decode
+        }
         else {
             decoder.copy = ffmpeg::av_frame_alloc();
             decoder.shrinker = std::make_unique<CardShrinker>();
@@ -210,9 +218,10 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
     }
     Decoder decoder;
     result.error = openDecoder(input.context(), true, decoding, decoder);
+    triedCard = decoder.onCard; // also when opening failed on the card, so that the processor tries it again
+    result.cardNote = decoder.cardNote;
     if (!result.error.isEmpty())
         return result;
-    triedCard = decoder.onCard;
     {
         const ffmpeg::AVCodecParameters* picture = input.context()->streams[decoder.stream]->codecpar;
         const char* profile = ffmpeg::avcodec_profile_name(picture->codec_id, picture->profile);
@@ -364,12 +373,27 @@ ExtractionResult extract(const QString& filePathName, Decoding decoding)
 {
     bool triedCard = false;
     ExtractionResult result = extractOnce(filePathName, decoding, triedCard);
+    const bool cardFailed = triedCard && (!result.error.isEmpty() || result.samples.empty());
+    if (triedCard && !ScanControl::stopRequested()) {
+        // Only a card that failed counts towards reconnecting: one that declines a format (FFmpeg then decodes it on
+        // the processor in the same decoder) works fine for the next video.
+        if (result.decodedOnCard)
+            HardwareDecoding::reportOutcome(true);
+        else if (cardFailed)
+            HardwareDecoding::reportOutcome(false);
+    }
+    QString cardNote = result.cardNote;
+    if (triedCard && !result.decodedOnCard)
+        cardNote = cardFailed ? QStringLiteral("the graphics card failed: %1")
+                                    .arg(result.error.isEmpty() ? QStringLiteral("no pictures") : result.error)
+                              : QStringLiteral("the graphics card declined this format");
     // The processor decodes anything FFmpeg can; the card may not (an unusual profile, a size beyond its limit, a
     // driver problem), and then reports errors or yields no pictures. Redoing such a video on the processor keeps
     // the card a pure speed-up: it never loses a timeline the processor would have found.
     const bool stopped = ScanControl::stopRequested();
-    if (triedCard && !stopped && (!result.error.isEmpty() || result.samples.empty()))
+    if (cardFailed && !stopped)
         result = extractOnce(filePathName, Decoding::processorOnly, triedCard);
+    result.cardNote = cardNote;
     return result;
 }
 

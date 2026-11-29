@@ -21,31 +21,74 @@ struct Device {
     ffmpeg::AVHWDeviceType type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
 };
 
-const Device& device()
+// After this many videos in a row that the card was meant to decode but did not, its connection is made anew.
+// Why: in one long session (a scan, its matching, then another scan) every video started falling back to the
+// processor, with no driver error logged, until the program was restarted: the connection had stopped working.
+// Decoders already open keep the connection they have; FFmpeg frees an old one when its last decoder closes.
+constexpr int FAILURES_BEFORE_RECONNECTING = 4;
+
+std::mutex& deviceMutex()
 {
-    static Device created;
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static std::mutex mutex;
+    return mutex;
+}
+
+Device& currentDevice()
+{
+    static Device device;
+    return device;
+}
+
+// Opens a connection to the card into `device`; it stays empty when there is no usable card. Call with
+// deviceMutex() held.
+void connect(Device& device)
+{
 #if defined(Q_OS_WIN)
-        const char* const candidates[] = {"d3d11va"};
+    const char* const candidates[] = {"d3d11va"};
 #elif defined(Q_OS_MACOS)
-        const char* const candidates[] = {"videotoolbox"};
+    const char* const candidates[] = {"videotoolbox"};
 #else
-        const char* const candidates[] = {"vaapi"};
+    const char* const candidates[] = {"vaapi"};
 #endif
-        for (const char* name : candidates) {
-            const ffmpeg::AVHWDeviceType type = ffmpeg::av_hwdevice_find_type_by_name(name);
-            if (type == ffmpeg::AV_HWDEVICE_TYPE_NONE)
-                continue; // not built into this FFmpeg
-            ffmpeg::AVBufferRef* context = nullptr;
-            if (ffmpeg::av_hwdevice_ctx_create(&context, type, nullptr, nullptr, 0) >= 0) {
-                created.context = context; // one device shared by every decoder; FFmpeg locks it between threads
-                created.type = type;
-                break;
-            }
+    for (const char* name : candidates) {
+        const ffmpeg::AVHWDeviceType type = ffmpeg::av_hwdevice_find_type_by_name(name);
+        if (type == ffmpeg::AV_HWDEVICE_TYPE_NONE)
+            continue; // not built into this FFmpeg
+        ffmpeg::AVBufferRef* context = nullptr;
+        if (ffmpeg::av_hwdevice_ctx_create(&context, type, nullptr, nullptr, 0) >= 0) {
+            device.context = context; // one connection shared by every decoder; FFmpeg locks it between threads
+            device.type = type;
+            return;
         }
-    });
-    return created;
+    }
+}
+
+// The card's connection, made on first use. Returns a reference of its own, which the caller unrefs (null when there
+// is no usable card), so that reconnecting never frees a connection still in use.
+ffmpeg::AVBufferRef* deviceReference(ffmpeg::AVHWDeviceType* type = nullptr)
+{
+    static bool connected = false;
+    std::lock_guard lock(deviceMutex());
+    if (!connected) {
+        connect(currentDevice());
+        connected = true;
+    }
+    const Device& device = currentDevice();
+    if (type != nullptr)
+        *type = device.type;
+    return device.context != nullptr ? ffmpeg::av_buffer_ref(device.context) : nullptr;
+}
+
+std::atomic<int>& failuresInARow()
+{
+    static std::atomic<int> count{0};
+    return count;
+}
+
+std::atomic<int>& reconnections()
+{
+    static std::atomic<int> count{0};
+    return count;
 }
 
 std::atomic<int>& decodersOnCard()
@@ -96,8 +139,10 @@ Slot& Slot::operator=(Slot&& other) noexcept
 Slot tryAcquire()
 {
     Slot slot;
-    if (device().context == nullptr)
+    ffmpeg::AVBufferRef* device = deviceReference();
+    if (device == nullptr)
         return slot;
+    ffmpeg::av_buffer_unref(&device);
     int current = decodersOnCard().load();
     while (current < MAX_DECODERS_ON_CARD)
         if (decodersOnCard().compare_exchange_weak(current, current + 1)) {
@@ -111,17 +156,19 @@ bool attach(ffmpeg::AVCodecContext* context, const ffmpeg::AVCodec* codec, const
 {
     if (!slot || codec == nullptr)
         return false;
-    const Device& card = device();
+    ffmpeg::AVHWDeviceType type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
+    ffmpeg::AVBufferRef* device = deviceReference(&type);
+    if (device == nullptr)
+        return false;
     for (int index = 0;; ++index) {
         const ffmpeg::AVCodecHWConfig* config = ffmpeg::avcodec_get_hw_config(codec, index);
-        if (config == nullptr)
+        if (config == nullptr) {
+            ffmpeg::av_buffer_unref(&device);
             return false; // this codec has no decoder on the card
-        if ((config->methods & ffmpeg::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) == 0
-            || config->device_type != card.type)
+        }
+        if ((config->methods & ffmpeg::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) == 0 || config->device_type != type)
             continue;
-        context->hw_device_ctx = ffmpeg::av_buffer_ref(card.context);
-        if (context->hw_device_ctx == nullptr)
-            return false;
+        context->hw_device_ctx = device; // the decoder now owns this reference
         context->opaque = reinterpret_cast<void*>(static_cast<intptr_t>(config->pix_fmt));
         context->get_format = chooseFormat;
         // The card does the decoding; processor threads would only add frame-threading on top of the hardware
@@ -146,13 +193,50 @@ const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFr
     return copy;
 }
 
+void reportOutcome(bool decodedOnCard)
+{
+    if (decodedOnCard) {
+        failuresInARow() = 0;
+        return;
+    }
+    if (++failuresInARow() < FAILURES_BEFORE_RECONNECTING)
+        return;
+    std::lock_guard lock(deviceMutex());
+    if (failuresInARow() < FAILURES_BEFORE_RECONNECTING)
+        return; // another thread reconnected meanwhile
+    Device& device = currentDevice();
+    ffmpeg::av_buffer_unref(&device.context); // decoders still using it keep it alive
+    device.type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
+    connect(device);
+    failuresInARow() = 0;
+    ++reconnections();
+}
+
+int decodersInUse()
+{
+    return decodersOnCard().load();
+}
+
+int maxDecodersOnCard()
+{
+    return MAX_DECODERS_ON_CARD;
+}
+
+int reconnectionCount()
+{
+    return reconnections().load();
+}
+
 QString description()
 {
-    const Device& card = device();
-    if (card.context == nullptr)
+    ffmpeg::AVHWDeviceType type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
+    ffmpeg::AVBufferRef* device = deviceReference(&type);
+    if (device == nullptr)
         return QStringLiteral("processor only (no graphics card decoder available)");
-    return QStringLiteral("graphics card (%1) for up to %2 videos at once, processor for the others")
-        .arg(QString::fromLatin1(ffmpeg::av_hwdevice_get_type_name(card.type)))
-        .arg(MAX_DECODERS_ON_CARD);
+    ffmpeg::av_buffer_unref(&device);
+    return QStringLiteral("graphics card (%1) for up to %2 videos at once, processor for the others (%3 in use now)")
+        .arg(QString::fromLatin1(ffmpeg::av_hwdevice_get_type_name(type)))
+        .arg(MAX_DECODERS_ON_CARD)
+        .arg(decodersInUse());
 }
 } // namespace HardwareDecoding
