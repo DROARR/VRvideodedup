@@ -1,7 +1,10 @@
 #include "hardwaredecoding.h"
 
 #include <atomic>
+#include <cstdarg>
 #include <mutex>
+#include <set>
+#include <string>
 
 namespace HardwareDecoding
 {
@@ -63,6 +66,8 @@ void connect(Device& device)
     }
 }
 
+void logCallback(void* context, int level, const char* format, va_list arguments);
+
 // The card's connection, made on first use. Returns a reference of its own, which the caller unrefs (null when there
 // is no usable card), so that reconnecting never frees a connection still in use.
 ffmpeg::AVBufferRef* deviceReference(ffmpeg::AVHWDeviceType* type = nullptr)
@@ -70,6 +75,7 @@ ffmpeg::AVBufferRef* deviceReference(ffmpeg::AVHWDeviceType* type = nullptr)
     static bool connected = false;
     std::lock_guard lock(deviceMutex());
     if (!connected) {
+        ffmpeg::av_log_set_callback(logCallback);
         connect(currentDevice());
         connected = true;
     }
@@ -77,6 +83,41 @@ ffmpeg::AVBufferRef* deviceReference(ffmpeg::AVHWDeviceType* type = nullptr)
     if (type != nullptr)
         *type = device.type;
     return device.context != nullptr ? ffmpeg::av_buffer_ref(device.context) : nullptr;
+}
+
+// FFmpeg's own words for why the card refused or failed, per thread (decoding here runs on the calling thread). The
+// app keeps FFmpeg's log quiet, so this is the only place they surface: the first error, or else the first warning.
+thread_local std::string cardMessage;
+thread_local int cardMessageLevel = AV_LOG_QUIET;
+
+void logCallback(void* context, int level, const char* format, va_list arguments)
+{
+    if (level <= AV_LOG_WARNING && (cardMessage.empty() || (level <= AV_LOG_ERROR && cardMessageLevel > AV_LOG_ERROR)))
+    {
+        va_list copy;
+        va_copy(copy, arguments);
+        char line[512];
+        int prefix = 1;
+        ffmpeg::av_log_format_line(context, level, format, copy, line, sizeof(line), &prefix);
+        va_end(copy);
+        cardMessage = line;
+        while (!cardMessage.empty() && (cardMessage.back() == '\n' || cardMessage.back() == '\r'))
+            cardMessage.pop_back();
+        cardMessageLevel = level;
+    }
+    ffmpeg::av_log_default_callback(context, level, format, arguments);
+}
+
+std::mutex& formatsMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::set<QString>& formatsDecodedOnCard()
+{
+    static std::set<QString> formats;
+    return formats;
 }
 
 std::atomic<int>& failuresInARow()
@@ -210,6 +251,31 @@ void reportOutcome(bool decodedOnCard)
     connect(device);
     failuresInARow() = 0;
     ++reconnections();
+}
+
+void clearCardMessage()
+{
+    cardMessage.clear();
+    cardMessageLevel = AV_LOG_QUIET;
+}
+
+QString takeCardMessage()
+{
+    const QString message = QString::fromStdString(cardMessage).trimmed();
+    clearCardMessage();
+    return message;
+}
+
+void noteDecodedOnCard(const QString& format)
+{
+    std::lock_guard lock(formatsMutex());
+    formatsDecodedOnCard().insert(format);
+}
+
+bool decodedOnCardBefore(const QString& format)
+{
+    std::lock_guard lock(formatsMutex());
+    return formatsDecodedOnCard().count(format) > 0;
 }
 
 int decodersInUse()

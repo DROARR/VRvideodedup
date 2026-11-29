@@ -49,6 +49,15 @@ QString description();
 // Whether a video meant for the card was decoded there. Several in a row that were not make a new connection to the
 // card (see FAILURES_BEFORE_RECONNECTING in the .cpp).
 void reportOutcome(bool decodedOnCard);
+
+// FFmpeg's first error (or warning) on this thread since the last clear, which says why the card refused or failed.
+void clearCardMessage();
+QString takeCardMessage();
+
+// Picture formats the card decoded this session: a format it later declines means the card ran short of something,
+// not that it cannot decode it.
+void noteDecodedOnCard(const QString& format);
+bool decodedOnCardBefore(const QString& format);
 int decodersInUse();
 int maxDecodersOnCard();
 int reconnectionCount();

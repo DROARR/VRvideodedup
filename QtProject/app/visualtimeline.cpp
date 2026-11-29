@@ -217,6 +217,7 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
         return result;
     }
     Decoder decoder;
+    HardwareDecoding::clearCardMessage();
     result.error = openDecoder(input.context(), true, decoding, decoder);
     triedCard = decoder.onCard; // also when opening failed on the card, so that the processor tries it again
     result.cardNote = decoder.cardNote;
@@ -373,20 +374,30 @@ ExtractionResult extract(const QString& filePathName, Decoding decoding)
 {
     bool triedCard = false;
     ExtractionResult result = extractOnce(filePathName, decoding, triedCard);
+    const QString ffmpegSays = HardwareDecoding::takeCardMessage();
     const bool cardFailed = triedCard && (!result.error.isEmpty() || result.samples.empty());
+    // The card declining a format it decoded earlier this session ran short of something (decoders, memory): a
+    // failure, which a new connection cures, as restarting the program did. Declining a format it never decoded
+    // (8K H.264 on NVIDIA cards) is just what the card can do, and FFmpeg then decodes on the processor.
+    const bool declinedKnownFormat = triedCard && !cardFailed && !result.decodedOnCard
+                                     && HardwareDecoding::decodedOnCardBefore(result.pictureFormat);
     if (triedCard && !ScanControl::stopRequested()) {
-        // Only a card that failed counts towards reconnecting: one that declines a format (FFmpeg then decodes it on
-        // the processor in the same decoder) works fine for the next video.
-        if (result.decodedOnCard)
+        if (result.decodedOnCard) {
             HardwareDecoding::reportOutcome(true);
-        else if (cardFailed)
+            HardwareDecoding::noteDecodedOnCard(result.pictureFormat);
+        }
+        else if (cardFailed || declinedKnownFormat)
             HardwareDecoding::reportOutcome(false);
     }
     QString cardNote = result.cardNote;
-    if (triedCard && !result.decodedOnCard)
+    if (triedCard && !result.decodedOnCard) {
         cardNote = cardFailed ? QStringLiteral("the graphics card failed: %1")
                                     .arg(result.error.isEmpty() ? QStringLiteral("no pictures") : result.error)
-                              : QStringLiteral("the graphics card declined this format");
+                   : declinedKnownFormat ? QStringLiteral("the graphics card declined a format it decoded earlier")
+                                         : QStringLiteral("the graphics card declined this format");
+        if (!ffmpegSays.isEmpty())
+            cardNote += QStringLiteral(" [FFmpeg: %1]").arg(ffmpegSays);
+    }
     // The processor decodes anything FFmpeg can; the card may not (an unusual profile, a size beyond its limit, a
     // driver problem), and then reports errors or yields no pictures. Redoing such a video on the processor keeps
     // the card a pure speed-up: it never loses a timeline the processor would have found.
