@@ -1,5 +1,9 @@
 #ifdef _WIN32
-// Windows' headers before FFmpeg's, which include them inside a namespace too.
+// Windows' headers before FFmpeg's, which include them inside a namespace too. NOMINMAX: windows.h otherwise defines
+// min and max as macros, which breaks std::max.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <d3d11.h>
 #endif
 
@@ -83,10 +87,10 @@ struct CardShrinker::State {
             return false;
         inputWidth = frame->width;
         inputHeight = frame->height;
-        const double scale = static_cast<double>(SHRUNK_EDGE) / std::max(inputWidth, inputHeight);
+        const double scale = static_cast<double>(SHRUNK_EDGE) / (std::max)(inputWidth, inputHeight);
         // NV12 needs even sizes.
-        const UINT width = std::max(2, static_cast<int>(inputWidth * scale + 1) & ~1);
-        const UINT height = std::max(2, static_cast<int>(inputHeight * scale + 1) & ~1);
+        const UINT width = (std::max)(2, static_cast<int>(inputWidth * scale + 1) & ~1);
+        const UINT height = (std::max)(2, static_cast<int>(inputHeight * scale + 1) & ~1);
 
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
         content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -210,7 +214,7 @@ CardShrinker::~CardShrinker() = default;
 const ffmpeg::AVFrame* CardShrinker::shrink(const ffmpeg::AVFrame* frame)
 {
     if (_broken || frame->format != ffmpeg::AV_PIX_FMT_D3D11 || frame->hw_frames_ctx == nullptr
-        || std::max(frame->width, frame->height) <= SHRINK_ABOVE_EDGE)
+        || (std::max)(frame->width, frame->height) <= SHRINK_ABOVE_EDGE)
         return nullptr;
     // FFmpeg's D3D11 frames: the surface pool's texture array, and which of its slices holds this picture.
     auto* texture = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
