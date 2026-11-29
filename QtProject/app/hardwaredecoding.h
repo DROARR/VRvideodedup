@@ -16,8 +16,8 @@
 // the card cannot do (a codec, a size, a failure mid-file) falls back to the processor, which always works.
 namespace HardwareDecoding
 {
-// A slot on the card for one decoder, released when this goes out of scope. Empty when none is free or the card
-// cannot decode at all.
+// A place on the card for one decoder, with a connection to the card of its own, released when this goes out of
+// scope. Empty when none is free or the card cannot decode at all.
 class Slot
 {
   public:
@@ -28,10 +28,16 @@ class Slot
     Slot(const Slot&) = delete;
     Slot& operator=(const Slot&) = delete;
     explicit operator bool() const { return _held; }
+    // The card failed on this slot's connection: it is closed rather than lent again.
+    void markBroken() { _broken = true; }
 
   private:
     friend Slot tryAcquire();
+    friend bool attach(ffmpeg::AVCodecContext*, const ffmpeg::AVCodec*, const Slot&);
+    void release();
     bool _held = false;
+    bool _broken = false;
+    ffmpeg::AVBufferRef* _connection = nullptr; // lent from the pool for as long as the slot is held
 };
 Slot tryAcquire();
 
@@ -45,10 +51,6 @@ const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFr
 
 // For the log: what decodes keyframes, e.g. "graphics card (d3d11va)" or "processor only".
 QString description();
-
-// Whether a video meant for the card was decoded there, on this thread. Failures in a row make this thread a new
-// connection to the card (see FAILURES_BEFORE_RECONNECTING and ThreadDevice in the .cpp).
-void reportOutcome(bool decodedOnCard);
 
 // FFmpeg's first error (or warning) on this thread since the last clear, which says why the card refused or failed.
 void clearCardMessage();

@@ -217,6 +217,20 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
         return result;
     }
     Decoder decoder;
+    // On any return: a connection the card failed on (or declined a format on that it decoded before) is closed
+    // rather than lent to another video. Destroyed before the decoder, while its slot is still held.
+    struct CloseConnectionIfFailed {
+        Decoder& decoder;
+        ExtractionResult& result;
+        ~CloseConnectionIfFailed()
+        {
+            if (!decoder.onCard || result.decodedOnCard)
+                return;
+            const bool failed = !result.error.isEmpty() || result.samples.empty();
+            if (failed || HardwareDecoding::decodedOnCardBefore(result.pictureFormat))
+                decoder.slot.markBroken();
+        }
+    } closeConnectionIfFailed{decoder, result};
     HardwareDecoding::clearCardMessage();
     result.error = openDecoder(input.context(), true, decoding, decoder);
     triedCard = decoder.onCard; // also when opening failed on the card, so that the processor tries it again
@@ -376,19 +390,13 @@ ExtractionResult extract(const QString& filePathName, Decoding decoding)
     ExtractionResult result = extractOnce(filePathName, decoding, triedCard);
     const QString ffmpegSays = HardwareDecoding::takeCardMessage();
     const bool cardFailed = triedCard && (!result.error.isEmpty() || result.samples.empty());
-    // The card declining a format it decoded earlier this session ran short of something (decoders, memory): a
-    // failure, which a new connection cures, as restarting the program did. Declining a format it never decoded
-    // (8K H.264 on NVIDIA cards) is just what the card can do, and FFmpeg then decodes on the processor.
+    // The card declining a format it decoded earlier this session is a failure of that video's connection, which
+    // extractOnce() then closed. Declining a format it never decoded (8K H.264 on NVIDIA cards) is just what the card
+    // can do, and FFmpeg then decodes on the processor.
     const bool declinedKnownFormat = triedCard && !cardFailed && !result.decodedOnCard
                                      && HardwareDecoding::decodedOnCardBefore(result.pictureFormat);
-    if (triedCard && !ScanControl::stopRequested()) {
-        if (result.decodedOnCard) {
-            HardwareDecoding::reportOutcome(true);
-            HardwareDecoding::noteDecodedOnCard(result.pictureFormat);
-        }
-        else if (cardFailed || declinedKnownFormat)
-            HardwareDecoding::reportOutcome(false);
-    }
+    if (result.decodedOnCard)
+        HardwareDecoding::noteDecodedOnCard(result.pictureFormat);
     QString cardNote = result.cardNote;
     if (triedCard && !result.decodedOnCard) {
         cardNote = cardFailed ? QStringLiteral("the graphics card failed: %1")
@@ -419,9 +427,20 @@ std::vector<Sample> decodeRangeOnce(const QString& filePathName, int64_t fromMs,
     if (input.context() == nullptr)
         return samples;
     Decoder decoder;
-    if (!openDecoder(input.context(), false, decoding, decoder).isEmpty())
+    // A connection the card gave no frames on is closed rather than lent to another video.
+    struct CloseConnectionIfFailed {
+        Decoder& decoder;
+        const std::vector<Sample>& samples;
+        ~CloseConnectionIfFailed()
+        {
+            if (decoder.onCard && samples.empty())
+                decoder.slot.markBroken();
+        }
+    } closeConnectionIfFailed{decoder, samples};
+    const QString opened = openDecoder(input.context(), false, decoding, decoder);
+    decodedOnCard = decoder.onCard; // also when opening failed on the card, so that the processor tries it again
+    if (!opened.isEmpty())
         return samples;
-    decodedOnCard = decoder.onCard;
 
     const int64_t target =
         decoder.start + std::max<int64_t>(0, fromMs) * decoder.timeBase.den / (1000LL * decoder.timeBase.num);

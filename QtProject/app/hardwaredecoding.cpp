@@ -5,6 +5,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace HardwareDecoding
 {
@@ -18,10 +19,6 @@ namespace
 // system memory, which slows those decoders but stays correct, and a card that refuses one falls back to the
 // processor.
 constexpr int MAX_DECODERS_ON_CARD = 32;
-
-// After this many videos in a row on which a thread's connection to the card failed (or declined a format the card
-// decoded before), that thread makes itself a new connection.
-constexpr int FAILURES_BEFORE_RECONNECTING = 2;
 
 // Opens a connection to the card; null when there is no usable card.
 ffmpeg::AVBufferRef* connect(ffmpeg::AVHWDeviceType& type)
@@ -45,56 +42,72 @@ ffmpeg::AVBufferRef* connect(ffmpeg::AVHWDeviceType& type)
     return nullptr;
 }
 
-// Each processing thread has a connection of its own. Why: with one connection shared by all 16 threads of a scan,
-// FFmpeg locks it around every use, so they queued on each other; and in long sessions the shared connection went
-// wrong for all of them at once: the card declined formats it had decoded minutes before, then a scan froze with
-// every thread waiting and nothing logged by the driver, each time cured only by restarting the program. A
-// connection per thread isolates them: a connection that goes wrong only affects its thread, which replaces it.
-struct ThreadDevice {
-    ffmpeg::AVBufferRef* context = nullptr;
-    ffmpeg::AVHWDeviceType type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
-    bool connected = false;
-    int failuresInARow = 0;
-    ~ThreadDevice() { ffmpeg::av_buffer_unref(&context); }
-};
-thread_local ThreadDevice threadDevice;
-
 void logCallback(void* context, int level, const char* format, va_list arguments);
 
-void installLogCallback()
-{
-    static std::once_flag once;
-    std::call_once(once, [] { ffmpeg::av_log_set_callback(logCallback); });
-}
-
-// Whether this computer has a card to decode on, found once by opening and closing a connection.
-struct Availability {
-    bool available = false;
+// Connections to the card, each lent to one decoder at a time (with its Slot) and returned when it closes. Why:
+// with one connection shared by all 16 threads of a scan, FFmpeg locked it around every use, and in long sessions it
+// went wrong for all of them at once: the card declined formats it had decoded minutes before, then a scan froze
+// with every thread waiting and nothing logged by the driver, each time cured only by restarting the program. A
+// connection per decoder isolates them, and one that failed is closed instead of returned.
+// Not a connection per thread: those were closed as threads ended, which on Windows happens under the system's
+// lock for loading and unloading, where releasing a graphics device can deadlock with the driver; the test program
+// hung on exit. So connections are only closed from ordinary code, and the pool is deliberately never destroyed:
+// the process's exit frees them.
+struct Pool {
+    std::mutex mutex;
+    std::vector<ffmpeg::AVBufferRef*> idle;
     ffmpeg::AVHWDeviceType type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
+    bool probed = false;
+    bool available = false;
 };
-const Availability& availability()
+
+Pool& pool()
 {
-    static const Availability found = [] {
-        installLogCallback();
-        Availability result;
-        ffmpeg::AVBufferRef* probe = connect(result.type);
-        result.available = probe != nullptr;
-        ffmpeg::av_buffer_unref(&probe);
-        return result;
-    }();
-    return found;
+    static Pool* const created = new Pool; // never deleted, see above
+    return *created;
 }
 
-// This thread's connection, made on first use; a reference of its own for the caller (null when there is no card).
-ffmpeg::AVBufferRef* deviceReference(ffmpeg::AVHWDeviceType* type)
+// Whether this computer has a card to decode on: the first connection, made once, is kept for the first decoder.
+bool cardAvailable()
 {
-    installLogCallback();
-    if (!threadDevice.connected) {
-        threadDevice.context = connect(threadDevice.type);
-        threadDevice.connected = true;
+    Pool& connections = pool();
+    std::lock_guard lock(connections.mutex);
+    if (!connections.probed) {
+        connections.probed = true;
+        ffmpeg::av_log_set_callback(logCallback);
+        if (ffmpeg::AVBufferRef* first = connect(connections.type)) {
+            connections.idle.push_back(first);
+            connections.available = true;
+        }
     }
-    *type = threadDevice.type;
-    return threadDevice.context != nullptr ? ffmpeg::av_buffer_ref(threadDevice.context) : nullptr;
+    return connections.available;
+}
+
+// A connection for one decoder: an idle one, or a new one. Null if none could be made.
+ffmpeg::AVBufferRef* lendConnection()
+{
+    Pool& connections = pool();
+    {
+        std::lock_guard lock(connections.mutex);
+        if (!connections.idle.empty()) {
+            ffmpeg::AVBufferRef* connection = connections.idle.back();
+            connections.idle.pop_back();
+            return connection;
+        }
+    }
+    ffmpeg::AVHWDeviceType type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
+    return connect(type);
+}
+
+void returnConnection(ffmpeg::AVBufferRef* connection, bool broken)
+{
+    if (broken) {
+        ffmpeg::av_buffer_unref(&connection); // FFmpeg frees it once no decoder or frame uses it
+        return;
+    }
+    Pool& connections = pool();
+    std::lock_guard lock(connections.mutex);
+    connections.idle.push_back(connection);
 }
 
 // FFmpeg's own words for why the card refused or failed, per thread (decoding here runs on the calling thread). The
@@ -157,22 +170,37 @@ ffmpeg::AVPixelFormat chooseFormat(ffmpeg::AVCodecContext* context, const ffmpeg
 
 Slot::~Slot()
 {
-    if (_held)
-        --decodersOnCard();
+    release();
 }
 
-Slot::Slot(Slot&& other) noexcept : _held(other._held)
+void Slot::release()
+{
+    if (_connection != nullptr)
+        returnConnection(_connection, _broken);
+    if (_held)
+        --decodersOnCard();
+    _connection = nullptr;
+    _held = false;
+    _broken = false;
+}
+
+Slot::Slot(Slot&& other) noexcept : _held(other._held), _broken(other._broken), _connection(other._connection)
 {
     other._held = false;
+    other._broken = false;
+    other._connection = nullptr;
 }
 
 Slot& Slot::operator=(Slot&& other) noexcept
 {
     if (this != &other) {
-        if (_held)
-            --decodersOnCard();
+        release();
         _held = other._held;
+        _broken = other._broken;
+        _connection = other._connection;
         other._held = false;
+        other._broken = false;
+        other._connection = nullptr;
     }
     return *this;
 }
@@ -180,7 +208,7 @@ Slot& Slot::operator=(Slot&& other) noexcept
 Slot tryAcquire()
 {
     Slot slot;
-    if (!availability().available)
+    if (!cardAvailable())
         return slot;
     int current = decodersOnCard().load();
     while (current < MAX_DECODERS_ON_CARD)
@@ -188,6 +216,11 @@ Slot tryAcquire()
             slot._held = true;
             break;
         }
+    if (slot._held) {
+        slot._connection = lendConnection();
+        if (slot._connection == nullptr)
+            slot.release();
+    }
     return slot;
 }
 
@@ -195,19 +228,16 @@ bool attach(ffmpeg::AVCodecContext* context, const ffmpeg::AVCodec* codec, const
 {
     if (!slot || codec == nullptr)
         return false;
-    ffmpeg::AVHWDeviceType type = ffmpeg::AV_HWDEVICE_TYPE_NONE;
-    ffmpeg::AVBufferRef* device = deviceReference(&type);
-    if (device == nullptr)
-        return false;
+    const ffmpeg::AVHWDeviceType type = pool().type;
     for (int index = 0;; ++index) {
         const ffmpeg::AVCodecHWConfig* config = ffmpeg::avcodec_get_hw_config(codec, index);
-        if (config == nullptr) {
-            ffmpeg::av_buffer_unref(&device);
+        if (config == nullptr)
             return false; // this codec has no decoder on the card
-        }
         if ((config->methods & ffmpeg::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) == 0 || config->device_type != type)
             continue;
-        context->hw_device_ctx = device; // the decoder now owns this reference
+        context->hw_device_ctx = ffmpeg::av_buffer_ref(slot._connection);
+        if (context->hw_device_ctx == nullptr)
+            return false;
         context->opaque = reinterpret_cast<void*>(static_cast<intptr_t>(config->pix_fmt));
         context->get_format = chooseFormat;
         // The card does the decoding; processor threads would only add frame-threading on top of the hardware
@@ -230,20 +260,6 @@ const ffmpeg::AVFrame* toSystemMemory(const ffmpeg::AVFrame* frame, ffmpeg::AVFr
     copy->width = frame->width;
     copy->height = frame->height;
     return copy;
-}
-
-void reportOutcome(bool decodedOnCard)
-{
-    if (decodedOnCard) {
-        threadDevice.failuresInARow = 0;
-        return;
-    }
-    if (++threadDevice.failuresInARow < FAILURES_BEFORE_RECONNECTING)
-        return;
-    // Decoders still using the old connection keep it alive until they close.
-    ffmpeg::av_buffer_unref(&threadDevice.context);
-    threadDevice.context = connect(threadDevice.type);
-    threadDevice.failuresInARow = 0;
 }
 
 void clearCardMessage()
@@ -283,12 +299,11 @@ int maxDecodersOnCard()
 
 QString description()
 {
-    const Availability& card = availability();
-    if (!card.available)
+    if (!cardAvailable())
         return QStringLiteral("processor only (no graphics card decoder available)");
-    return QStringLiteral("graphics card (%1), a connection per thread, for up to %2 videos at once, processor for "
+    return QStringLiteral("graphics card (%1), a connection per video, for up to %2 videos at once, processor for "
                           "the others (%3 in use now)")
-        .arg(QString::fromLatin1(ffmpeg::av_hwdevice_get_type_name(card.type)))
+        .arg(QString::fromLatin1(ffmpeg::av_hwdevice_get_type_name(pool().type)))
         .arg(MAX_DECODERS_ON_CARD)
         .arg(decodersInUse());
 }
