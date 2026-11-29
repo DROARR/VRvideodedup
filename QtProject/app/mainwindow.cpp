@@ -4,6 +4,7 @@
 #include "prefs.h"
 #include "scancontrol.h"
 #include "trimmedcopyfinder.h"
+#include "videodiscovery.h"
 #include <QElapsedTimer>
 #include <QProgressDialog>
 #include <QPromise>
@@ -432,10 +433,9 @@ void MainWindow::processVideos()
         return;
     }
 
-    // Process videos using QtConcurrent
-    // for reproduceability and easier user experience, we want to process videos in alphabetical order
-    QStringList sortedVids = QStringList(_everyVideo.begin(), _everyVideo.end());
-    sortedVids.sort(Qt::CaseInsensitive);
+    // Process videos using QtConcurrent, alphabetically within each drive and taking turns between drives (see
+    // processingOrder).
+    const QStringList sortedVids = processingOrder(QStringList(_everyVideo.begin(), _everyVideo.end()));
 
     QVector<QFuture<Video::ProcessingResult>> activeFutures;
 

@@ -31,6 +31,7 @@ class TestMainWindow : public QObject
     void test_videoExtensionsMatchRegardlessOfCase();
     void test_hiddenEntriesAreSkipped();
     void test_loadVideoExtensionFilters();
+    void test_processingTakesTurnsBetweenDrives();
     void test_emptyFolderScanLeavesNoSearchingMessage();
 
   private:
@@ -165,6 +166,32 @@ void TestMainWindow::test_hiddenEntriesAreSkipped()
     QVERIFY(!normal.isEmpty());
 
     QCOMPARE(discoveredVideosIn(_scanRoot->path()), QSet<QString>({normal}));
+}
+
+// Scanning several drives at once must not read one drive at a time: each drive's videos stay alphabetical, and
+// the order takes turns between drives so all of them are read at the same time.
+void TestMainWindow::test_processingTakesTurnsBetweenDrives()
+{
+    const QStringList videos = {
+        QStringLiteral("B:/vr/b2.mp4"), QStringLiteral("A:/vr/a3.mp4"), QStringLiteral("A:/family/A1.mp4"),
+        QStringLiteral("B:/vr/b1.mp4"), QStringLiteral("A:/vr/a2.mp4"), QStringLiteral("C:/c1.mp4"),
+    };
+    const auto driveOf = [](const QString& path) { return path.left(3); };
+    const QStringList expected = {
+        QStringLiteral("A:/family/A1.mp4"), QStringLiteral("B:/vr/b1.mp4"), QStringLiteral("C:/c1.mp4"),
+        QStringLiteral("A:/vr/a2.mp4"),     QStringLiteral("B:/vr/b2.mp4"), QStringLiteral("A:/vr/a3.mp4"),
+    };
+    QCOMPARE(processingOrder(videos, driveOf), expected);
+
+    // One drive: plain alphabetical order, as before.
+    const QStringList oneDrive = {QStringLiteral("A:/b.mp4"), QStringLiteral("A:/C.mp4"), QStringLiteral("A:/a.mp4")};
+    QCOMPARE(processingOrder(oneDrive, driveOf),
+             QStringList({QStringLiteral("A:/a.mp4"), QStringLiteral("A:/b.mp4"), QStringLiteral("A:/C.mp4")}));
+
+    // Real paths resolve to their drive.
+    QTemporaryDir folder;
+    QVERIFY(folder.isValid());
+    QVERIFY(!storageRootOf(folder.filePath(QStringLiteral("x.mp4"))).isEmpty());
 }
 
 void TestMainWindow::test_loadVideoExtensionFilters()

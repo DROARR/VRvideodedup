@@ -4,7 +4,9 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QRegularExpression>
+#include <QStorageInfo>
 #include <QTextStream>
 
 namespace
@@ -119,4 +121,42 @@ VideoDiscoveryResult discoverVideos(const QStringList& directories, const QStrin
     }
 
     return result;
+}
+
+QString storageRootOf(const QString& filePathName)
+{
+    const QStorageInfo storage(QFileInfo(filePathName).absolutePath());
+    return storage.isValid() ? storage.rootPath() : QString();
+}
+
+QStringList processingOrder(const QStringList& videos, const std::function<QString(const QString&)>& driveOf)
+{
+    QStringList sorted = videos;
+    sorted.sort(Qt::CaseInsensitive);
+
+    // One QStorageInfo lookup per folder rather than per video: a library holds tens of thousands of videos in far
+    // fewer folders.
+    QHash<QString, QString> driveOfFolder;
+    QStringList drives; // in order of first appearance, so the order stays alphabetical by drive too
+    QHash<QString, QStringList> videosOnDrive;
+    for (const QString& video : sorted) {
+        const QString folder = QFileInfo(video).path();
+        auto known = driveOfFolder.constFind(folder);
+        if (known == driveOfFolder.constEnd())
+            known = driveOfFolder.insert(folder, driveOf(video));
+        QStringList& onDrive = videosOnDrive[*known];
+        if (onDrive.isEmpty())
+            drives.append(*known);
+        onDrive.append(video);
+    }
+
+    QStringList ordered;
+    ordered.reserve(sorted.size());
+    for (qsizetype turn = 0; ordered.size() < sorted.size(); ++turn)
+        for (const QString& drive : drives) {
+            const QStringList& onDrive = videosOnDrive[drive];
+            if (turn < onDrive.size())
+                ordered.append(onDrive[turn]);
+        }
+    return ordered;
 }
