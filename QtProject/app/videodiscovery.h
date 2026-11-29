@@ -38,7 +38,7 @@ QString storageRootOf(const QString& filePathName);
 int maxVideosAtOnceOn(const QString& storageRoot);
 
 // Hands out videos to process: alphabetical within each drive, taking turns between drives, and never more videos
-// from one drive at once than it suits.
+// from one drive at once than it suits while other drives have videos left.
 // Why: reading picture timelines, with the decoding done on the graphics card, left one external drive 100% busy
 // while card and processor idled. Alphabetical order put all of one drive's videos first, so every thread waited on
 // that drive; taking turns spreads the threads over all scanned drives, which read at the same time. Keeping each

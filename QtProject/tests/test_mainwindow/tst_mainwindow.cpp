@@ -190,22 +190,24 @@ void TestMainWindow::test_processingTakesTurnsBetweenDrives()
     QVERIFY(unlimited.allTaken());
     QVERIFY(unlimited.limitedDrives().isEmpty());
 
-    // A: spins and may read one video at a time: after its first, only other drives' videos are handed out until it
-    // finishes.
-    ProcessingQueue limited(videos, driveOf, [](const QString& drive) { return drive == QStringLiteral("A:/") ? 1 : 0; });
+    // A: spins and may read one video at a time while other drives have videos: after its first, only theirs are
+    // handed out until it finishes.
+    const QStringList moreOnB = videos + QStringList({QStringLiteral("B:/vr/b3.mp4"), QStringLiteral("B:/vr/b4.mp4")});
+    ProcessingQueue limited(moreOnB, driveOf,
+                            [](const QString& drive) { return drive == QStringLiteral("A:/") ? 1 : 0; });
     QCOMPARE(limited.limitedDrives().size(), 1);
     QCOMPARE(limited.takeNext(), QStringLiteral("A:/family/A1.mp4"));
     QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b1.mp4"));
     QCOMPARE(limited.takeNext(), QStringLiteral("C:/c1.mp4"));
-    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b2.mp4"));
-    QCOMPARE(limited.takeNext(), QString()); // only A: has videos left, and it is busy
-    QVERIFY(!limited.allTaken());
+    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b2.mp4")); // A: is busy
     limited.finished(QStringLiteral("A:/family/A1.mp4"));
     QCOMPARE(limited.takeNext(), QStringLiteral("A:/vr/a2.mp4"));
-    QCOMPARE(limited.takeNext(), QString());
-    limited.finished(QStringLiteral("A:/vr/a2.mp4"));
+    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b3.mp4")); // A: is busy again
+    QCOMPARE(limited.takeNext(), QStringLiteral("B:/vr/b4.mp4"));
+    // Only A: has videos left now: its limit no longer holds, as it would only leave threads idle.
     QCOMPARE(limited.takeNext(), QStringLiteral("A:/vr/a3.mp4"));
     QVERIFY(limited.allTaken());
+    QCOMPARE(limited.takeNext(), QString());
 
     // Real paths resolve to their drive, and asking whether it spins must not fail.
     QTemporaryDir folder;

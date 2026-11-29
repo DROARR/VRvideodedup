@@ -197,6 +197,15 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
     if (!result.error.isEmpty())
         return result;
     triedCard = decoder.onCard;
+    {
+        const ffmpeg::AVCodecParameters* picture = input.context()->streams[decoder.stream]->codecpar;
+        const char* profile = ffmpeg::avcodec_profile_name(picture->codec_id, picture->profile);
+        result.pictureFormat = QStringLiteral("%1%2 %3x%4")
+                                   .arg(QString::fromLatin1(ffmpeg::avcodec_get_name(picture->codec_id)),
+                                        profile ? QStringLiteral(" ") + QString::fromLatin1(profile) : QString())
+                                   .arg(picture->width)
+                                   .arg(picture->height);
+    }
 
     ffmpeg::AVPacket* packet = ffmpeg::av_packet_alloc();
     ffmpeg::AVFrame* frame = ffmpeg::av_frame_alloc();

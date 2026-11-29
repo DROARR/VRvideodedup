@@ -40,6 +40,7 @@ struct ExtractionResult {
     std::vector<Sample> samples; // sorted by time
     QString error;               // decoding problem; samples then hold what could be read before it
     bool decodedOnCard = false;  // pictures came off the graphics card (false when the processor redid the video)
+    QString pictureFormat;       // e.g. "hevc Main 10 7680x3840", for the log: says why the card declined a video
     // Where the time went, for the verbose log: what to speed up next.
     struct Times {
         int64_t readingNs = 0;        // jumping to and reading keyframes from the drive

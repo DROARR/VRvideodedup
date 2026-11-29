@@ -194,9 +194,18 @@ ProcessingQueue::ProcessingQueue(const QStringList& videos, const DriveOf& drive
 
 QString ProcessingQueue::takeNext()
 {
+    // A drive's limit only holds while another drive has videos left to give the threads instead. Once one drive is
+    // all that is left (the end of every scan, or a scan of one drive), keeping its limit only idled the machine:
+    // the end of an 8 drive scan ran 3 videos at a time on one disk, the processor nearly idle, for hours.
+    qsizetype drivesWithVideosLeft = 0;
+    for (const Drive& drive : _drives)
+        if (drive.next < drive.videos.size())
+            ++drivesWithVideosLeft;
+    const bool limitsApply = drivesWithVideosLeft > 1;
     for (qsizetype tried = 0; tried < _drives.size(); ++tried) {
         Drive& drive = _drives[(_turn + tried) % _drives.size()];
-        if (drive.next == drive.videos.size() || (drive.maxAtOnce > 0 && drive.reading >= drive.maxAtOnce))
+        if (drive.next == drive.videos.size()
+            || (limitsApply && drive.maxAtOnce > 0 && drive.reading >= drive.maxAtOnce))
             continue;
         _turn = (_turn + tried + 1) % _drives.size();
         ++drive.reading;
