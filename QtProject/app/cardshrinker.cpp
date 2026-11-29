@@ -12,6 +12,8 @@
 #ifdef _WIN32
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace ffmpeg
@@ -23,6 +25,44 @@ extern "C" {
 
 namespace
 {
+thread_local std::string failure;
+
+std::string describe(HRESULT result)
+{
+    const char* name = "";
+    switch (static_cast<unsigned long>(result)) {
+    case 0x887A0001UL:
+        name = " invalid call";
+        break;
+    case 0x887A0005UL:
+        name = " device removed";
+        break;
+    case 0x887A0006UL:
+        name = " device hung";
+        break;
+    case 0x887A0007UL:
+        name = " device reset";
+        break;
+    case 0x887A0020UL:
+        name = " driver internal error";
+        break;
+    case 0x8007000EUL:
+        name = " out of memory";
+        break;
+    default:
+        break;
+    }
+    char text[64];
+    std::snprintf(text, sizeof(text), "%08lx%s", static_cast<unsigned long>(result), name);
+    return text;
+}
+
+std::string removedReasonOf(ID3D11Device* device)
+{
+    const HRESULT reason = device != nullptr ? device->GetDeviceRemovedReason() : S_OK;
+    return reason == S_OK ? std::string() : describe(reason);
+}
+
 template <typename T> void release(T*& object)
 {
     if (object != nullptr)
@@ -213,7 +253,13 @@ CardShrinker::~CardShrinker() = default;
 
 const ffmpeg::AVFrame* CardShrinker::shrink(const ffmpeg::AVFrame* frame)
 {
-    if (_broken || frame->format != ffmpeg::AV_PIX_FMT_D3D11 || frame->hw_frames_ctx == nullptr
+    // VSDC_SHRINK_ON_CARD=0 copies whole pictures back instead: a switch for telling whether shrinking on the card is
+    // what makes Windows remove card connections in long scans.
+    static const bool off = [] {
+        const char* setting = std::getenv("VSDC_SHRINK_ON_CARD");
+        return setting != nullptr && std::strcmp(setting, "0") == 0;
+    }();
+    if (off || _broken || frame->format != ffmpeg::AV_PIX_FMT_D3D11 || frame->hw_frames_ctx == nullptr
         || (std::max)(frame->width, frame->height) <= SHRINK_ABOVE_EDGE)
         return nullptr;
     // FFmpeg's D3D11 frames: the surface pool's texture array, and which of its slices holds this picture.
@@ -221,26 +267,57 @@ const ffmpeg::AVFrame* CardShrinker::shrink(const ffmpeg::AVFrame* frame)
     const UINT slice = static_cast<UINT>(reinterpret_cast<intptr_t>(frame->data[1]));
     if (_state && (_state->inputWidth != frame->width || _state->inputHeight != frame->height))
         _state.reset(); // the picture size changed mid-stream
-    if (!_state) {
-        _state = std::make_unique<State>();
-        if (!_state->setUp(frame, texture)) {
-            _state.reset();
-            _broken = true;
-            return nullptr;
+    auto fail = [&](const char* step) -> const ffmpeg::AVFrame* {
+        failure = std::string("shrinking on the card failed at ") + step;
+        if (_state && _state->device != nullptr) {
+            const std::string removed = removedReasonOf(_state->device->device);
+            if (!removed.empty())
+                failure += ", device removed: " + removed;
         }
-    }
-    if (!_state->shrink(texture, slice)) {
         _state.reset();
         _broken = true;
         return nullptr;
+    };
+    if (!_state) {
+        _state = std::make_unique<State>();
+        if (!_state->setUp(frame, texture))
+            return fail("setting up");
     }
+    if (!_state->shrink(texture, slice))
+        return fail("shrinking");
+    failure.clear();
     return _state->shrunk;
+}
+
+std::string CardShrinker::removedReason(const ffmpeg::AVBufferRef* hwDeviceContext)
+{
+    if (hwDeviceContext == nullptr)
+        return {};
+    const auto* device = reinterpret_cast<const ffmpeg::AVHWDeviceContext*>(hwDeviceContext->data);
+    if (device->type != ffmpeg::AV_HWDEVICE_TYPE_D3D11VA)
+        return {};
+    return removedReasonOf(static_cast<const ffmpeg::AVD3D11VADeviceContext*>(device->hwctx)->device);
+}
+
+std::string CardShrinker::lastFailure()
+{
+    return failure;
 }
 
 #else
 
 struct CardShrinker::State {
 };
+
+std::string CardShrinker::removedReason(const ffmpeg::AVBufferRef*)
+{
+    return {};
+}
+
+std::string CardShrinker::lastFailure()
+{
+    return {};
+}
 
 CardShrinker::CardShrinker() = default;
 CardShrinker::~CardShrinker() = default;

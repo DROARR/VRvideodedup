@@ -382,6 +382,16 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
     if (failedCopiesFromCard > 0 && result.error.isEmpty())
         result.error =
             QStringLiteral("could not copy %1 pictures back from the graphics card").arg(failedCopiesFromCard);
+    // What went wrong on the card, for the log: Windows removing the connection, or shrinking giving up.
+    if (decoder.onCard) {
+        QStringList trouble;
+        const std::string removed = CardShrinker::removedReason(decoder.context->hw_device_ctx);
+        if (!removed.empty())
+            trouble.append(QStringLiteral("connection removed by Windows: %1").arg(QString::fromStdString(removed)));
+        if (decoder.shrinker && decoder.shrinker->broken())
+            trouble.append(QString::fromStdString(CardShrinker::lastFailure()));
+        result.cardTrouble = trouble.join(QStringLiteral("; "));
+    }
     ffmpeg::sws_freeContext(scaler);
     ffmpeg::av_frame_free(&frame);
     ffmpeg::av_packet_free(&packet);
@@ -402,6 +412,7 @@ ExtractionResult extract(const QString& filePathName, Decoding decoding)
                                      && HardwareDecoding::decodedOnCardBefore(result.pictureFormat);
     if (result.decodedOnCard)
         HardwareDecoding::noteDecodedOnCard(result.pictureFormat);
+    const QString cardTrouble = result.cardTrouble;
     QString cardNote = result.cardNote;
     if (triedCard && !result.decodedOnCard) {
         cardNote = cardFailed ? QStringLiteral("the graphics card failed: %1")
@@ -418,6 +429,7 @@ ExtractionResult extract(const QString& filePathName, Decoding decoding)
     if (cardFailed && !stopped)
         result = extractOnce(filePathName, Decoding::processorOnly, triedCard);
     result.cardNote = cardNote;
+    result.cardTrouble = cardTrouble;
     return result;
 }
 

@@ -189,7 +189,10 @@ void Video::processVisualTimeline(const Db* cache)
                                          ? QStringLiteral("processor")
                                          : QStringLiteral("processor, as %1").arg(extraction.cardNote))
                                 .arg(seconds(times.readingNs), seconds(times.decodingNs), seconds(times.copyingNs),
-                                     seconds(times.fingerprintingNs), extraction.pictureFormat));
+                                     seconds(times.fingerprintingNs), extraction.pictureFormat)
+                                + (extraction.cardTrouble.isEmpty()
+                                       ? QString()
+                                       : QStringLiteral(" [card trouble: %1]").arg(extraction.cardTrouble)));
     }
     if (!extraction.error.isEmpty() && _prefs.isVerbose())
         Message::Get()->add(QStringLiteral("Picture timeline of %1 could not be fully read, so it may be missed as a cut "

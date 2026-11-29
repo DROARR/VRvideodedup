@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 
 #include "ffmpeg.h"
 
@@ -41,6 +42,15 @@ class CardShrinker
     // `frame` decoded on the card, shrunk to SHRUNK_EDGE on its longer side, in memory the scaler can read (NV12), or
     // null if not done. Valid until the next call. After a failure it stops trying for this decoder.
     const ffmpeg::AVFrame* shrink(const ffmpeg::AVFrame* frame);
+
+    // Why Windows removed the card connection behind `hwDeviceContext` (an FFmpeg hardware device), e.g.
+    // "887a0006 device hung"; empty when it was not removed, or not on Windows.
+    static std::string removedReason(const ffmpeg::AVBufferRef* hwDeviceContext);
+
+    // What the last failed shrink() on this thread failed at, for the log; empty after a success.
+    static std::string lastFailure();
+    // shrink() failed for this decoder and stopped trying.
+    bool broken() const { return _broken; }
 
   private:
     struct State;
