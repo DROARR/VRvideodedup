@@ -12,6 +12,7 @@
 #include <QImage>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <set>
@@ -536,92 +537,101 @@ Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int6
 
 std::vector<std::pair<int, int>> candidatePairs(const std::vector<const std::vector<Sample>*>& samplesPerVideo)
 {
+    // Works through one video at a time, against the videos after it. Why: collecting every close pair of samples
+    // first held all of them in memory at once, which grows with the square of a library's look-alike footage: a scan
+    // of ~11,000 VR videos (~3.7 million samples, many from the same studios and sets) ran a PC out of memory.
+    // Video by video, memory is bounded by one video's close pairs, and the result is the same: every pair is still
+    // found once, from its first video, and pairs come out in the same order.
     struct Entry {
         uint16_t band;
         int video;
         uint32_t index;
+        bool operator<(const Entry& o) const
+        {
+            return std::tie(band, video, index) < std::tie(o.band, o.video, o.index);
+        }
     };
+    std::array<std::vector<Entry>, BANDS> entriesPerBand;
+    for (int band = 0; band < BANDS; ++band) {
+        std::vector<Entry>& entries = entriesPerBand[band];
+        for (int video = 0; video < static_cast<int>(samplesPerVideo.size()); ++video)
+            for (uint32_t index = 0; index < samplesPerVideo[video]->size(); ++index)
+                entries.push_back(
+                    {static_cast<uint16_t>((*samplesPerVideo[video])[index].phash >> (16 * band)), video, index});
+        std::sort(entries.begin(), entries.end());
+    }
+
     struct ClosePair {
-        int videoA;
         int videoB;
         uint32_t indexA;
         uint32_t indexB;
         bool operator<(const ClosePair& o) const
         {
-            return std::tie(videoA, videoB, indexA, indexB) < std::tie(o.videoA, o.videoB, o.indexA, o.indexB);
+            return std::tie(videoB, indexA, indexB) < std::tie(o.videoB, o.indexA, o.indexB);
         }
         bool operator==(const ClosePair& o) const
         {
-            return videoA == o.videoA && videoB == o.videoB && indexA == o.indexA && indexB == o.indexB;
+            return videoB == o.videoB && indexA == o.indexA && indexB == o.indexB;
         }
     };
-    std::vector<ClosePair> close;
-    for (int band = 0; band < BANDS; ++band) {
-        std::vector<Entry> entries;
-        for (int video = 0; video < static_cast<int>(samplesPerVideo.size()); ++video)
-            for (uint32_t index = 0; index < samplesPerVideo[video]->size(); ++index)
-                entries.push_back(
-                    {static_cast<uint16_t>((*samplesPerVideo[video])[index].phash >> (16 * band)), video, index});
-        std::sort(entries.begin(), entries.end(), [](const Entry& l, const Entry& r) {
-            return std::tie(l.band, l.video, l.index) < std::tie(r.band, r.video, r.index);
-        });
-        for (size_t start = 0; start < entries.size();) {
-            size_t end = start;
-            while (end < entries.size() && entries[end].band == entries[start].band)
-                ++end;
-            // A band value shared by very many samples is a dark or flat picture: no evidence of a copy.
-            if (end - start <= MAX_BAND_GROUP)
-                for (size_t first = start; first < end; ++first)
-                    for (size_t second = first + 1; second < end; ++second) {
-                        const Entry& l = entries[first];
-                        const Entry& r = entries[second];
-                        if (l.video == r.video)
-                            continue;
-                        if (similarity((*samplesPerVideo[l.video])[l.index].phash,
-                                       (*samplesPerVideo[r.video])[r.index].phash)
-                            >= 64 - CLOSE_BITS)
-                            close.push_back({l.video, r.video, l.index, r.index});
-                    }
-            start = end;
-        }
-    }
-    std::sort(close.begin(), close.end());
-    close.erase(std::unique(close.begin(), close.end()), close.end()); // a pair agreeing on two bands votes once
-
     struct Vote {
-        int videoA;
         int videoB;
         int64_t bucket;
-        bool operator<(const Vote& o) const
-        {
-            return std::tie(videoA, videoB, bucket) < std::tie(o.videoA, o.videoB, o.bucket);
-        }
+        bool operator<(const Vote& o) const { return std::tie(videoB, bucket) < std::tie(o.videoB, o.bucket); }
     };
-    std::vector<Vote> votes;
-    for (const ClosePair& pair : close) {
-        const int64_t offset = static_cast<int64_t>((*samplesPerVideo[pair.videoA])[pair.indexA].timeMs)
-                               - (*samplesPerVideo[pair.videoB])[pair.indexB].timeMs;
-        votes.push_back({pair.videoA, pair.videoB,
-                         static_cast<int64_t>(std::floor(static_cast<double>(offset) / CANDIDATE_BUCKET_MS))});
-    }
-    std::sort(votes.begin(), votes.end());
-
     std::vector<std::pair<int, int>> result;
-    for (size_t start = 0; start < votes.size();) {
-        size_t end = start;
-        while (end < votes.size() && !(votes[start] < votes[end]))
-            ++end;
-        // Offsets spread over a keyframe spacing, so a bucket also counts its next neighbour's votes.
-        size_t next = end;
-        while (next < votes.size() && votes[next].videoA == votes[start].videoA
-               && votes[next].videoB == votes[start].videoB && votes[next].bucket == votes[start].bucket + 1)
-            ++next;
-        if (static_cast<int>(next - start) >= MIN_CANDIDATE_VOTES) {
-            const auto pair = std::make_pair(votes[start].videoA, votes[start].videoB);
-            if (result.empty() || result.back() != pair)
-                result.push_back(pair);
+    std::vector<ClosePair> close;
+    std::vector<Vote> votes;
+    for (int videoA = 0; videoA < static_cast<int>(samplesPerVideo.size()); ++videoA) {
+        if (ScanControl::stopRequested())
+            break;
+        const std::vector<Sample>& samplesA = *samplesPerVideo[videoA];
+        close.clear();
+        for (int band = 0; band < BANDS; ++band) {
+            const std::vector<Entry>& entries = entriesPerBand[band];
+            for (uint32_t indexA = 0; indexA < samplesA.size(); ++indexA) {
+                const uint16_t value = static_cast<uint16_t>(samplesA[indexA].phash >> (16 * band));
+                const auto group = std::equal_range(entries.begin(), entries.end(), Entry{value, 0, 0},
+                                                    [](const Entry& l, const Entry& r) { return l.band < r.band; });
+                // A band value shared by very many samples is a dark or flat picture: no evidence of a copy.
+                if (static_cast<size_t>(group.second - group.first) > MAX_BAND_GROUP)
+                    continue;
+                // Entries are sorted by video within the group: only later videos, each pair found from its first.
+                for (auto entry = std::upper_bound(group.first, group.second, Entry{value, videoA, UINT32_MAX});
+                     entry != group.second; ++entry)
+                    if (similarity(samplesA[indexA].phash, (*samplesPerVideo[entry->video])[entry->index].phash)
+                        >= 64 - CLOSE_BITS)
+                        close.push_back({entry->video, indexA, entry->index});
+            }
         }
-        start = end;
+        std::sort(close.begin(), close.end());
+        close.erase(std::unique(close.begin(), close.end()), close.end()); // a pair agreeing on two bands votes once
+
+        votes.clear();
+        for (const ClosePair& pair : close) {
+            const int64_t offset = static_cast<int64_t>(samplesA[pair.indexA].timeMs)
+                                   - (*samplesPerVideo[pair.videoB])[pair.indexB].timeMs;
+            votes.push_back(
+                {pair.videoB, static_cast<int64_t>(std::floor(static_cast<double>(offset) / CANDIDATE_BUCKET_MS))});
+        }
+        std::sort(votes.begin(), votes.end());
+
+        for (size_t start = 0; start < votes.size();) {
+            size_t end = start;
+            while (end < votes.size() && !(votes[start] < votes[end]))
+                ++end;
+            // Offsets spread over a keyframe spacing, so a bucket also counts its next neighbour's votes.
+            size_t next = end;
+            while (next < votes.size() && votes[next].videoB == votes[start].videoB
+                   && votes[next].bucket == votes[start].bucket + 1)
+                ++next;
+            if (static_cast<int>(next - start) >= MIN_CANDIDATE_VOTES) {
+                const auto pair = std::make_pair(videoA, votes[start].videoB);
+                if (result.empty() || result.back() != pair)
+                    result.push_back(pair);
+            }
+            start = end;
+        }
     }
     return result;
 }
