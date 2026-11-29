@@ -7,10 +7,13 @@ namespace HardwareDecoding
 {
 namespace
 {
-// The card has one video engine, which two decoders keep busy while the processor reads and scales their pictures.
-// Each 8K HEVC decoder holds about 20 full-size surfaces, roughly 1 GB of video memory, so more would risk running
-// a typical card out of memory for no gain.
-constexpr int MAX_DECODERS_ON_CARD = 2;
+// Measured on a VR library with an RTX 5090: a video read on the card took ~30 s against 60-115 s on the processor,
+// and with two decoders the card was only ~20% busy while the processor, decoding the other 14 videos of a 16
+// thread scan, sat at 80-90%. Each decoder spends most of its time seeking and reading between keyframes, so
+// several share the card's video engines well. Each 8K HEVC decoder holds roughly 1 GB of video memory, so eight
+// use ~8-12 GB: comfortable on large cards, and on smaller ones Windows pages surfaces to system memory, which slows
+// those decoders but stays correct.
+constexpr int MAX_DECODERS_ON_CARD = 8;
 
 struct Device {
     ffmpeg::AVBufferRef* context = nullptr;
