@@ -32,6 +32,7 @@ constexpr qint64 FIXTURE_BYTES_BUDGET = 900000;
 // Steady footage looks alike for a while around each moment, so a picture alignment is only frame exact to within
 // about the time the picture takes to change visibly.
 constexpr int64_t OFFSET_TOLERANCE_MS = 1500;
+constexpr int64_t KEYFRAME_OFFSET_TOLERANCE_MS = 3000;
 
 QString samplesRoot()
 {
@@ -259,12 +260,43 @@ void TestPictureCuts::test_onlyDecisiveKeyframesSkipTheFrameByFrameCheck()
     QVERIFY(brief.aligned);
     QVERIFY(!TrimmedCopyFinder::settledByKeyframes(brief).has_value());
 
-    // The fixtures' two scenes of one set never settle from keyframes.
+    // A room filmed by a fixed camera: every picture of it looks like every other within a few bits, so a clip from
+    // another scene there lines up at some offset, yet looks about as much like many other moments.
+    std::vector<VisualTimeline::Sample> room;
+    const uint64_t roomPicture = random();
+    auto inRoom = [&](uint32_t i) { return roomPicture ^ (1ULL << (i % 64)) ^ (1ULL << ((i * 5 + 3) % 64)); };
+    for (uint32_t i = 0; i < 200; ++i)
+        room.push_back({i * 2000, inRoom(i)});
+    std::vector<VisualTimeline::Sample> otherScene;
+    for (uint32_t i = 0; i < 40; ++i)
+        otherScene.push_back({i * 2000, inRoom(i + 1000)});
+    const VisualTimeline::Alignment sameRoom = VisualTimeline::align(room, otherScene, 400000, 80000);
+    QVERIFY(!TrimmedCopyFinder::settledByKeyframes(sameRoom).has_value());
+
+    // A set filmed again looks alike at many moments: dismissed without decoding, while copies never are.
+    QVERIFY(TrimmedCopyFinder::clearlyLookAlike(sameRoom));
+    QVERIFY(!TrimmedCopyFinder::clearlyLookAlike(copyAlignment));
+    QVERIFY(!TrimmedCopyFinder::clearlyLookAlike(lookAlike)); // as far apart, but each at its own moment: checked
+
+    // The fixtures: a re-encoded cut settles from its keyframes, two scenes of one set never do.
+    const auto full = processed(QDir(_root).filePath(QStringLiteral("picture-cuts/p-full.mp4")));
+    const auto cut = processed(QDir(_root).filePath(QStringLiteral("picture-cuts/p-cut-reencoded.mp4")));
+    QVERIFY(TrimmedCopyFinder::settledByKeyframes(
+                VisualTimeline::align(full->visualTimeline, cut->visualTimeline, full->duration, cut->duration))
+                .has_value());
     const QString first = QDir(_root).filePath(QStringLiteral("picture-cuts/n-same-set-other-action.mp4"));
     const QString second = QDir(_root).filePath(QStringLiteral("picture-cuts/n-same-set-another-action.mp4"));
     const auto a = VisualTimeline::extract(first, VisualTimeline::Decoding::processorOnly).samples;
     const auto b = VisualTimeline::extract(second, VisualTimeline::Decoding::processorOnly).samples;
     QVERIFY(!TrimmedCopyFinder::settledByKeyframes(VisualTimeline::align(a, b, 60000, 60000)).has_value());
+    QVERIFY(TrimmedCopyFinder::clearlyLookAlike(VisualTimeline::align(a, b, 60000, 60000)));
+    for (const QString& clip : {QStringLiteral("p-cut-lossless.mp4"), QStringLiteral("p-cut-reencoded.mp4"),
+                                QStringLiteral("p-cut-remaster.mp4"), QStringLiteral("p-two-parts.mp4")}) {
+        const auto copy = processed(QDir(_root).filePath(QStringLiteral("picture-cuts/") + clip));
+        QVERIFY2(!TrimmedCopyFinder::clearlyLookAlike(
+                     VisualTimeline::align(full->visualTimeline, copy->visualTimeline, full->duration, copy->duration)),
+                 qPrintable(clip));
+    }
 }
 
 // The whole path with sound matching off: every clip cut from p-full.mp4 has other sound than it, so any match
@@ -302,9 +334,11 @@ void TestPictureCuts::test_cutsWithOtherSoundAreFound()
         const auto match = matches.find(full, clipPath);
         QVERIFY2(match.has_value(), qPrintable(QStringLiteral("Missed %1").arg(clip.clip)));
         QVERIFY(match->byPicture);
+        // Pairs settled from keyframes alone know their offset to within the fixtures' keyframe spacing.
+        const int64_t tolerance = match->offsetFromKeyframes ? KEYFRAME_OFFSET_TOLERANCE_MS : OFFSET_TOLERANCE_MS;
         bool nearExpected = false;
         for (const int64_t offset : clip.offsetsMs)
-            nearExpected = nearExpected || qAbs(match->offsetMs - offset) <= OFFSET_TOLERANCE_MS;
+            nearExpected = nearExpected || qAbs(match->offsetMs - offset) <= tolerance;
         QVERIFY2(nearExpected,
                  qPrintable(QStringLiteral("%1 found at offset %2 ms").arg(clip.clip).arg(match->offsetMs)));
     }

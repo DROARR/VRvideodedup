@@ -763,12 +763,19 @@ void Comparison::updateUI()
         const double offsetSeconds = _trimmedCopy->offsetMs / 1000.0;
         ui->identicalBits->setText(QStringLiteral("Offset copy: %1 of same %4, moments %2s later in %3")
                                        .arg(readableDuration(_trimmedCopy->overlapMs))
-                                       .arg(QString::number(qAbs(offsetSeconds), 'f', 1))
+                                       .arg((_trimmedCopy->offsetFromKeyframes ? QStringLiteral("about ")
+                                                                               : QString())
+                                            + QString::number(qAbs(offsetSeconds), 'f', 1))
                                        .arg(offsetSeconds >= 0 ? QStringLiteral("left") : QStringLiteral("right"))
                                        .arg(_trimmedCopy->byPicture ? QStringLiteral("picture")
                                                                     : QStringLiteral("sound")));
         ui->identicalBits->setToolTip(
-            (_trimmedCopy->byPicture
+            (_trimmedCopy->byPicture && _trimmedCopy->offsetFromKeyframes
+                 ? QStringLiteral("Cut copy: found by lining up keyframes of the two videos (their sound differs): "
+                                  "many keyframes nearly identical at one offset (%1/64 same bits at the median), so "
+                                  "not checked frame by frame and the offset is only known to within a keyframe or "
+                                  "two. Their lengths differ, so automatic deletion skips this pair.")
+             : _trimmedCopy->byPicture
                  ? QStringLiteral("Cut copy: found by lining up keyframes of the two videos (their sound differs), then "
                                   "confirmed frame by frame at the matching times (%1/64 same bits at worst). Their "
                                   "lengths differ, so automatic deletion skips this pair.")

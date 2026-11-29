@@ -15,6 +15,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <map>
 #include <set>
 
 namespace VisualTimeline
@@ -48,6 +49,8 @@ constexpr size_t MAX_BAND_GROUP = 200;
 constexpr int MAX_VIDEOS_SHARING_A_PICTURE = 16;
 constexpr int64_t CANDIDATE_BUCKET_MS = 2000;
 constexpr int MIN_CANDIDATE_VOTES = 3;
+// A clip keyframe looking this many bits closer to its moment of the longer video than to any other is distinctive.
+constexpr int MIN_DISTINCTIVE_MARGIN_BITS = 3;
 
 struct Decoder {
     ffmpeg::AVCodecContext* context = nullptr;
@@ -482,6 +485,9 @@ Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int6
     };
 
     std::vector<std::pair<int64_t, int64_t>> coveredIntervals;
+    std::vector<std::pair<uint32_t, int>> supporting; // b time and bits apart of each sample supporting the offset
+    int64_t strongestFrom = 0;
+    int64_t strongestTo = 0;
     size_t strongest = 0;
     size_t end = 0;
     for (size_t start = 0; start < matches.size(); ++start) {
@@ -511,9 +517,13 @@ Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int6
             std::vector<int64_t> offsets;
             std::vector<int> bitsApart;
             result.matchedSampleTimesMs.clear();
+            supporting.clear();
+            strongestFrom = matches[start].offset;
+            strongestTo = matches[end - 1].offset;
             for (const auto& [time, match] : best) {
                 offsets.push_back(match->offset);
                 bitsApart.push_back(64 - match->similarity);
+                supporting.push_back({time, 64 - match->similarity});
                 result.matchedSampleTimesMs.push_back(time);
             }
             std::nth_element(bitsApart.begin(), bitsApart.begin() + static_cast<std::ptrdiff_t>(bitsApart.size() / 2),
@@ -532,29 +542,51 @@ Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int6
         for (const Match& match : matches)
             lookingAlike.insert(match.bTime);
         result.samplesLookingAlike = static_cast<int>(lookingAlike.size());
+        // Each supporting sample's closest look elsewhere in a, well away from the offset.
+        std::map<uint32_t, int> closestElsewhere;
+        for (const Match& match : matches)
+            if (match.offset < strongestFrom - window || match.offset > strongestTo + window) {
+                auto [entry, added] = closestElsewhere.try_emplace(match.bTime, 64 - match.similarity);
+                if (!added)
+                    entry->second = std::min(entry->second, 64 - match.similarity);
+            }
+        for (const auto& [time, bits] : supporting) {
+            const auto elsewhere = closestElsewhere.find(time);
+            if (elsewhere == closestElsewhere.end() || elsewhere->second - bits >= MIN_DISTINCTIVE_MARGIN_BITS)
+                ++result.distinctiveSamples;
+        }
     }
 
-    std::sort(coveredIntervals.begin(), coveredIntervals.end());
-    int64_t covered = 0;
-    int64_t reach = INT64_MIN;
-    for (auto [from, to] : coveredIntervals) {
-        from = std::max<int64_t>(from, 0);
-        to = std::min(to, bDurationMs);
-        if (to <= from)
-            continue;
-        if (from > reach) {
-            covered += to - from;
-            reach = to;
+    auto coveredBy = [bDurationMs](std::vector<std::pair<int64_t, int64_t>> intervals) {
+        std::sort(intervals.begin(), intervals.end());
+        int64_t covered = 0;
+        int64_t reach = INT64_MIN;
+        for (auto [from, to] : intervals) {
+            from = std::max<int64_t>(from, 0);
+            to = std::min(to, bDurationMs);
+            if (to <= from)
+                continue;
+            if (from > reach) {
+                covered += to - from;
+                reach = to;
+            }
+            else if (to > reach) {
+                covered += to - reach;
+                reach = to;
+            }
         }
-        else if (to > reach) {
-            covered += to - reach;
-            reach = to;
-        }
-    }
+        return covered;
+    };
     const int64_t shorter = std::min(aDurationMs, bDurationMs);
-    result.overlapMs = std::min(covered, shorter);
-    result.aligned = shorter >= AudioFingerprint::MIN_DURATION_MS
-                     && result.overlapMs >= AudioFingerprint::requiredOverlapMs(shorter);
+    const bool longEnough = shorter >= AudioFingerprint::MIN_DURATION_MS;
+    result.overlapMs = std::min(coveredBy(coveredIntervals), shorter);
+    result.aligned = longEnough && result.overlapMs >= AudioFingerprint::requiredOverlapMs(shorter);
+    std::vector<std::pair<int64_t, int64_t>> offsetIntervals;
+    for (const auto& [time, bits] : supporting)
+        offsetIntervals.push_back(
+            {static_cast<int64_t>(time) - coverOf(time).first, static_cast<int64_t>(time) + coverOf(time).second});
+    result.offsetOverlapMs = std::min(coveredBy(offsetIntervals), shorter);
+    result.offsetAloneAligned = longEnough && result.offsetOverlapMs >= AudioFingerprint::requiredOverlapMs(shorter);
     return result;
 }
 

@@ -110,18 +110,24 @@ std::optional<int> TrimmedCopyFinder::confirmPictures(const Video& first, const 
 std::optional<TrimmedCopyMatch> TrimmedCopyFinder::settledByKeyframes(const VisualTimeline::Alignment& alignment)
 {
     const int supporting = static_cast<int>(alignment.matchedSampleTimesMs.size());
-    // Nearly all of the clip's looking-alike keyframes must support the one offset: two scenes of one set look alike
-    // at scattered offsets too.
-    if (!alignment.aligned || supporting < MIN_DECISIVE_KEYFRAMES
+    if (!alignment.aligned || !alignment.offsetAloneAligned || supporting < MIN_DECISIVE_KEYFRAMES
         || alignment.medianBitsApart > MAX_DECISIVE_MEDIAN_BITS_APART
-        || supporting * 5 < alignment.samplesLookingAlike * 4)
+        || alignment.distinctiveSamples * 100 < supporting * MIN_DECISIVE_DISTINCTIVE_PERCENT)
         return std::nullopt;
     TrimmedCopyMatch match;
     match.offsetMs = alignment.offsetMs; // from keyframes: within a keyframe spacing, not frame exact
-    match.overlapMs = alignment.overlapMs;
+    match.overlapMs = alignment.offsetOverlapMs;
     match.pictureSimilarity = 64 - alignment.medianBitsApart;
     match.byPicture = true;
+    match.offsetFromKeyframes = true;
     return match;
+}
+
+bool TrimmedCopyFinder::clearlyLookAlike(const VisualTimeline::Alignment& alignment)
+{
+    const int supporting = static_cast<int>(alignment.matchedSampleTimesMs.size());
+    return supporting >= MIN_KEYFRAMES_TO_DISMISS
+           && alignment.distinctiveSamples * 100 < supporting * MAX_LOOK_ALIKE_DISTINCTIVE_PERCENT;
 }
 
 std::optional<TrimmedCopyMatch> TrimmedCopyFinder::confirmTimeline(const QString& first, const QString& second,
@@ -313,6 +319,10 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
             if (candidate.match) {
                 if (progress != nullptr)
                     ++progress->settledByKeyframes;
+            }
+            else if (clearlyLookAlike(alignment)) {
+                if (progress != nullptr)
+                    ++progress->rejectedByKeyframes;
             }
             else {
                 if (progress != nullptr)

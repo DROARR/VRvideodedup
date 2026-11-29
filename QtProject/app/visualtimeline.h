@@ -61,10 +61,15 @@ struct Alignment {
     int64_t toleranceMs = 0; // how far the true offset may be from the estimate
     int64_t overlapMs = 0;   // time of b found in a
     std::vector<uint32_t> matchedSampleTimesMs; // b samples supporting the offset, to confirm against
-    // How decisive the keyframes are on their own (see TrimmedCopyFinder): of b's samples looking like any of a's,
-    // how many support the offset, and how far apart those are at the median.
+    // How decisive the keyframes are on their own (see TrimmedCopyFinder::settledByKeyframes): of b's samples looking
+    // like any of a's, how many support the offset; how far apart those are at the median; how many look clearly more
+    // like their moment of a than like any other (a copy) rather than about as much like many (a set filmed again);
+    // and how much of b the offset covers by itself.
     int samplesLookingAlike = 0;
     int medianBitsApart = 64;
+    int distinctiveSamples = 0;
+    int64_t offsetOverlapMs = 0;
+    bool offsetAloneAligned = false;
 };
 Alignment align(const std::vector<Sample>& a, const std::vector<Sample>& b, int64_t aDurationMs, int64_t bDurationMs);
 

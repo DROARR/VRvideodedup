@@ -16,10 +16,11 @@ class Prefs;
 class Video;
 
 struct TrimmedCopyMatch {
-    int64_t offsetMs = 0;      // time in the first video = time in the second video + offsetMs
-    int64_t overlapMs = 0;     // how much of their sound the two videos share
-    int pictureSimilarity = 0; // lowest pHash similarity (out of 64) among the frames that confirmed the pair
-    bool byPicture = false;    // found by picture timelines because their sound did not line up
+    int64_t offsetMs = 0;             // time in the first video = time in the second video + offsetMs
+    int64_t overlapMs = 0;            // how much of their sound the two videos share
+    int pictureSimilarity = 0;        // lowest pHash similarity (out of 64) among the frames that confirmed the pair
+    bool byPicture = false;           // found by picture timelines because their sound did not line up
+    bool offsetFromKeyframes = false; // settled from keyframes alone: offset within a keyframe spacing, not exact
 };
 
 // Pairs of videos that are the same content at an offset: trimmed, cut, given another intro or remastered copies.
@@ -48,7 +49,8 @@ constexpr int MIN_PICTURE_SIMILARITY = 56;
 struct Progress {
     std::atomic<int> done{0};
     std::atomic<int> total{0};
-    std::atomic<int> settledByKeyframes{0}; // picture pairs matched from their keyframes alone (settledByKeyframes())
+    std::atomic<int> settledByKeyframes{0};  // picture pairs matched from their keyframes alone (settledByKeyframes())
+    std::atomic<int> rejectedByKeyframes{0}; // picture pairs dismissed from their keyframes alone (clearlyLookAlike())
     std::atomic<int> checkedFrameByFrame{0};
 };
 
@@ -69,14 +71,25 @@ TrimmedCopyMatches find(const QVector<Video*>& videos, const Prefs& prefs, Progr
 std::optional<int> confirmPictures(const Video& first, const Video& second,
                                    const AudioFingerprint::Alignment& alignment, const Prefs& prefs);
 
-// A picture timeline alignment decisive on its own: many keyframes of the clip nearly identical to the longer video's,
-// at one offset. Why: confirming each alignment frame by frame decodes up to a few thousand frames of both videos,
+// A picture timeline alignment decisive on its own: many keyframes of the clip close to the longer video's at one
+// offset, which alone covers enough of the clip, nearly all of them looking clearly more like their own moment than
+// like any other. Why: confirming each alignment frame by frame decodes up to a few thousand frames of both videos,
 // and a scan of ~11,000 VR videos had ~10,000 to confirm, days of work. That check exists for pictures that look
-// alike without being one moment (one room filmed in two scenes by a fixed camera), which match by many more bits
-// apart: in the fixtures, copies median 0-6 bits apart, two scenes of one set 9. Only alignments beyond doubt skip it.
-constexpr int MIN_DECISIVE_KEYFRAMES = 12;
-constexpr int MAX_DECISIVE_MEDIAN_BITS_APART = 3;
+// alike without being one moment (one room filmed in two scenes by a fixed camera); those look about as much like
+// many moments of the other video. In the fixtures, copies have 85-100% of their supporting keyframes distinctive
+// and median 0-6 bits apart; two scenes of one set 0% and 9 bits. Anything less certain is checked frame by frame.
+constexpr int MIN_DECISIVE_KEYFRAMES = 10;
+constexpr int MAX_DECISIVE_MEDIAN_BITS_APART = 6;
+constexpr int MIN_DECISIVE_DISTINCTIVE_PERCENT = 80;
 std::optional<TrimmedCopyMatch> settledByKeyframes(const VisualTimeline::Alignment& alignment);
+
+// A picture timeline alignment whose keyframes look about as much like many moments of the longer video as like
+// their own: a place filmed again (a studio's set, a fixed camera's room), not a copy. Dismissed without the frame by
+// frame check, which rejected these anyway after decoding thousands of frames, and which on a VR library they were
+// most of. The cost: a copy of footage that barely changes (one long still shot) is not found by picture.
+constexpr int MIN_KEYFRAMES_TO_DISMISS = 6;
+constexpr int MAX_LOOK_ALIKE_DISTINCTIVE_PERCENT = 20;
+bool clearlyLookAlike(const VisualTimeline::Alignment& alignment);
 
 // The frame by frame check of a picture timeline alignment (first = longer video, second = the clip): the refined,
 // frame exact match when it holds, none otherwise.
