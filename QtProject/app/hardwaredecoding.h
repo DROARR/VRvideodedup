@@ -34,15 +34,19 @@ class Slot
     bool noConnection() const { return _noConnection; }
 
   private:
-    friend Slot tryAcquire();
+    friend Slot tryAcquire(int units);
     friend bool attach(ffmpeg::AVCodecContext*, const ffmpeg::AVCodec*, const Slot&);
     void release();
     bool _held = false;
     bool _broken = false;
     bool _noConnection = false;
+    int _units = 0;
     ffmpeg::AVBufferRef* _connection = nullptr; // lent from the pool for as long as the slot is held
 };
-Slot tryAcquire();
+// How much of the card a video's decoder uses, by its picture size and bit depth (see CARD_BUDGET_UNITS in the .cpp).
+int unitsFor(int width, int height, int bitDepth);
+// A place on the card for a decoder of `units`, waiting a while for room when the card is full.
+Slot tryAcquire(int units);
 
 // Sets the decoder up to decode on the card, before avcodec_open2. False when this codec cannot: decode on the
 // processor then. The slot must outlive the decoder.
@@ -63,9 +67,9 @@ QString takeCardMessage();
 // not that it cannot decode it.
 void noteDecodedOnCard(const QString& format);
 bool decodedOnCardBefore(const QString& format);
-int decodersInUse();
+int unitsInUse();
 int idleConnections();
-int maxDecodersOnCard();
+int budgetUnits();
 } // namespace HardwareDecoding
 
 #endif // HARDWAREDECODING_H

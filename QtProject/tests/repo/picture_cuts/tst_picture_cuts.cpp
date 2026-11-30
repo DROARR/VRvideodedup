@@ -4,6 +4,7 @@
 #include <QtTest>
 
 #include "../../../app/db.h"
+#include "../../../app/hardwaredecoding.h"
 #include "../../../app/prefs.h"
 #include "../../../app/scancontrol.h"
 #include "../../../app/trimmedcopyfinder.h"
@@ -56,6 +57,7 @@ class TestPictureCuts : public QObject
     void test_timelineIsNotReadWhenDisabled();
     void test_timelineSamplesKeyframes();
     void test_graphicsCardGivesTheProcessorsTimeline();
+    void test_heavierVideosTakeMoreOfTheCard();
     void test_picturesManyVideosShareAreNoEvidence();
     void test_onlyDecisiveKeyframesSkipTheFrameByFrameCheck();
     void test_cutsWithOtherSoundAreFound();
@@ -468,6 +470,18 @@ void TestPictureCuts::test_stopInterruptsReadingAndSearch()
     ScanControl::requestStop(true);
     QCOMPARE(TrimmedCopyFinder::find(videos, Prefs()).size(), 0);
     ScanControl::requestStop(false);
+}
+
+// A 10-bit 8K video needs twice the card memory of an 8-bit one: on an RTX 5090 the card refused some 10-bit 8K
+// decoders when 16 videos of any kind were allowed on it at once.
+void TestPictureCuts::test_heavierVideosTakeMoreOfTheCard()
+{
+    QCOMPARE(HardwareDecoding::unitsFor(8192, 4096, 8), 1);
+    QCOMPARE(HardwareDecoding::unitsFor(8192, 4096, 10), 2);
+    QCOMPARE(HardwareDecoding::unitsFor(7680, 3840, 10), 2);
+    QCOMPARE(HardwareDecoding::unitsFor(1920, 1080, 8), 1); // small videos still take a place
+    QVERIFY(HardwareDecoding::unitsFor(16384, 8192, 10) <= HardwareDecoding::budgetUnits()); // never more than the card
+    QCOMPARE(HardwareDecoding::unitsInUse(), 0);
 }
 
 QTEST_MAIN(TestPictureCuts)

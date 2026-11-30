@@ -1,6 +1,12 @@
 #include "hardwaredecoding.h"
 
+#include "scancontrol.h"
+
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <mutex>
 #include <set>
@@ -11,14 +17,16 @@ namespace HardwareDecoding
 {
 namespace
 {
-// Measured on a VR library with an RTX 5090: a video read on the card took ~30 s against 60-115 s on the processor.
-// Two decoders left the card ~20% busy, eight ~33%, while video memory use stayed at 12-15% of 32 GB: each decoder
-// spends most of its time seeking and reading between keyframes, so many share the card's video engines well and
-// keyframe-only decoding needs little memory. So every video of a typical scan (one per processor thread) may use
-// the card; the limit only guards against very wide machines. On a card with little memory Windows pages surfaces to
-// system memory, which slows those decoders but stays correct, and a card that refuses one falls back to the
-// processor.
-constexpr int MAX_DECODERS_ON_CARD = 32;
+// How much of the card the videos on it may use at once, in units of one 8-bit 8192x4096 video's decoder: about 20
+// working pictures of 50 MB, ~1 GB. A video counts by its picture size and bit depth (see unitsFor()), so a 10-bit
+// 8K video counts 2. Why: on an RTX 5090 (32 GB), with 16 videos on the card, some 10-bit 8K ones were refused
+// ("hwaccel initialisation returned error") every handful of videos, when enough of them, ~2 GB each, were on the card
+// together; 8-bit ones never were. 24 units leave headroom on a 32 GB card; on a smaller one Windows pages pictures
+// to system memory, which slows those decoders but stays correct, and a refused video falls back to the processor.
+constexpr int CARD_BUDGET_UNITS = 24;
+// A video finding the card full waits this long for room before decoding on the processor instead: decoding an 8K
+// video on the processor takes 45-90 s against ~15 s on the card, so a short wait is the faster way.
+constexpr int MAX_WAIT_FOR_ROOM_MS = 60000;
 
 // Opens a connection to the card; null when there is no usable card.
 ffmpeg::AVBufferRef* connect(ffmpeg::AVHWDeviceType& type)
@@ -145,10 +153,16 @@ std::set<QString>& formatsDecodedOnCard()
     return formats;
 }
 
-std::atomic<int>& decodersOnCard()
+struct Budget {
+    std::mutex mutex;
+    std::condition_variable freed;
+    int unitsInUse = 0;
+};
+
+Budget& budget()
 {
-    static std::atomic<int> count{0};
-    return count;
+    static Budget* const created = new Budget; // never deleted, like the pool: slots may be released at exit
+    return *created;
 }
 
 // The card's pixel format for each decoder, chosen in attach() and handed to FFmpeg's format callback.
@@ -177,15 +191,23 @@ void Slot::release()
 {
     if (_connection != nullptr)
         returnConnection(_connection, _broken);
-    if (_held)
-        --decodersOnCard();
+    if (_held) {
+        Budget& card = budget();
+        {
+            std::lock_guard lock(card.mutex);
+            card.unitsInUse -= _units;
+        }
+        card.freed.notify_all();
+    }
     _connection = nullptr;
     _held = false;
     _broken = false;
+    _units = 0;
 }
 
 Slot::Slot(Slot&& other) noexcept
-    : _held(other._held), _broken(other._broken), _noConnection(other._noConnection), _connection(other._connection)
+    : _held(other._held), _broken(other._broken), _noConnection(other._noConnection), _units(other._units),
+      _connection(other._connection)
 {
     other._held = false;
     other._broken = false;
@@ -200,6 +222,7 @@ Slot& Slot::operator=(Slot&& other) noexcept
         _broken = other._broken;
         _connection = other._connection;
         _noConnection = other._noConnection;
+        _units = other._units;
         other._held = false;
         other._broken = false;
         other._connection = nullptr;
@@ -207,23 +230,35 @@ Slot& Slot::operator=(Slot&& other) noexcept
     return *this;
 }
 
-Slot tryAcquire()
+int unitsFor(int width, int height, int bitDepth)
+{
+    const double bytes = static_cast<double>(width) * height * (bitDepth > 8 ? 2 : 1);
+    return std::clamp(static_cast<int>(std::ceil(bytes / (8192.0 * 4096.0))), 1, CARD_BUDGET_UNITS);
+}
+
+Slot tryAcquire(int units)
 {
     Slot slot;
     if (!cardAvailable())
         return slot;
-    int current = decodersOnCard().load();
-    while (current < MAX_DECODERS_ON_CARD)
-        if (decodersOnCard().compare_exchange_weak(current, current + 1)) {
-            slot._held = true;
-            break;
-        }
-    if (slot._held) {
-        slot._connection = lendConnection();
-        if (slot._connection == nullptr) {
-            slot.release();
-            slot._noConnection = true;
-        }
+    Budget& card = budget();
+    {
+        std::unique_lock lock(card.mutex);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(MAX_WAIT_FOR_ROOM_MS);
+        // In short waits, so that Stop is seen.
+        while (card.unitsInUse + units > CARD_BUDGET_UNITS && !ScanControl::stopRequested()
+               && std::chrono::steady_clock::now() < deadline)
+            card.freed.wait_for(lock, std::chrono::milliseconds(500));
+        if (card.unitsInUse + units > CARD_BUDGET_UNITS)
+            return slot;
+        card.unitsInUse += units;
+    }
+    slot._held = true;
+    slot._units = units;
+    slot._connection = lendConnection();
+    if (slot._connection == nullptr) {
+        slot.release();
+        slot._noConnection = true;
     }
     return slot;
 }
@@ -298,24 +333,26 @@ int idleConnections()
     return static_cast<int>(connections.idle.size());
 }
 
-int decodersInUse()
+int unitsInUse()
 {
-    return decodersOnCard().load();
+    Budget& card = budget();
+    std::lock_guard lock(card.mutex);
+    return card.unitsInUse;
 }
 
-int maxDecodersOnCard()
+int budgetUnits()
 {
-    return MAX_DECODERS_ON_CARD;
+    return CARD_BUDGET_UNITS;
 }
 
 QString description()
 {
     if (!cardAvailable())
         return QStringLiteral("processor only (no graphics card decoder available)");
-    return QStringLiteral("graphics card (%1), a connection per video, for up to %2 videos at once, processor for "
-                          "the others (%3 in use now)")
+    return QStringLiteral("graphics card (%1), a connection per video, up to %2 units of videos at once (an 8-bit 8K "
+                          "video is 1, a 10-bit one 2), processor when it stays full (%3 in use now)")
         .arg(QString::fromLatin1(ffmpeg::av_hwdevice_get_type_name(pool().type)))
-        .arg(MAX_DECODERS_ON_CARD)
-        .arg(decodersInUse());
+        .arg(CARD_BUDGET_UNITS)
+        .arg(unitsInUse());
 }
 } // namespace HardwareDecoding

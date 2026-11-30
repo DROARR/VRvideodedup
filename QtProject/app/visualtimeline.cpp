@@ -96,18 +96,19 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decodin
         decoder.context->thread_count = 2;
     }
     if (decoding == Decoding::cardWhenFree) {
-        decoder.slot = HardwareDecoding::tryAcquire();
+        const ffmpeg::AVPixFmtDescriptor* layout =
+            ffmpeg::av_pix_fmt_desc_get(static_cast<ffmpeg::AVPixelFormat>(stream->codecpar->format));
+        decoder.slot = HardwareDecoding::tryAcquire(HardwareDecoding::unitsFor(
+            stream->codecpar->width, stream->codecpar->height, layout ? layout->comp[0].depth : 8));
         decoder.onCard = HardwareDecoding::attach(decoder.context, codec, decoder.slot);
         if (!decoder.onCard) {
             if (decoder.slot.noConnection())
                 decoder.cardNote = QStringLiteral("no new connection to the graphics card could be made [FFmpeg: %1]")
                                        .arg(HardwareDecoding::takeCardMessage());
             else if (!decoder.slot)
-                decoder.cardNote = QStringLiteral("no free place on the graphics card (%1 of %2 in use, %3 idle "
-                                                  "connections)")
-                                       .arg(HardwareDecoding::decodersInUse())
-                                       .arg(HardwareDecoding::maxDecodersOnCard())
-                                       .arg(HardwareDecoding::idleConnections());
+                decoder.cardNote = QStringLiteral("the graphics card stayed full (%1 of %2 units in use)")
+                                       .arg(HardwareDecoding::unitsInUse())
+                                       .arg(HardwareDecoding::budgetUnits());
             else
                 decoder.cardNote = QStringLiteral("the graphics card has no decoder for this format");
             decoder.slot = {}; // free the slot for a video the card can decode
