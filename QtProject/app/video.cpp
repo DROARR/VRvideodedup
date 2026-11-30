@@ -127,6 +127,10 @@ Video::ProcessingResult Video::process()
         processAudio(cache.get());
     if (_prefs.detectCutCopiesByPicture())
         processVisualTimeline(cache.get());
+    else if (_prefs.detectTrimmedCopies() && cache != nullptr)
+        // Keyframes cached by an earlier picture scan let sound pairs be confirmed without decoding (see
+        // TrimmedCopyFinder::keyframesAtSoundOffset); none are read from the drive when picture search is off.
+        visualTimelineOnlyForSound = cache->readVisualTimeline(_filePathName, visualTimeline);
 
     result.success = true;
     // Cache metadata only after a full successful run: duration may still be 0 after metadata extraction

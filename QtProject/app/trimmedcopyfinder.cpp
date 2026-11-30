@@ -1,5 +1,8 @@
 #include "trimmedcopyfinder.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 #include "scancontrol.h"
 #include "video.h"
 #include "visualfingerprint.h"
@@ -212,6 +215,46 @@ std::optional<TrimmedCopyMatch> TrimmedCopyFinder::confirmTimeline(const QString
     return match;
 }
 
+// The keyframe timelines of a pair that sound lined up, read at that offset. Confirming each sound pair by decoding
+// pictures at a few aligned times costs seconds of reading 8K video from a drive per pair, which made sound scans of
+// a large library take days once tens of thousands of pairs lined up. When both videos have keyframe timelines
+// (cached by an earlier picture scan) and they line up at the same offset, the same rules that settle picture pairs
+// decide (settledByKeyframes(), clearlyLookAlike()); otherwise, or when the keyframes line up elsewhere or not at
+// all (rotated copies, too few keyframes), the pictures are decoded as before.
+TrimmedCopyFinder::KeyframeVerdict TrimmedCopyFinder::keyframesAtSoundOffset(
+    const Video& first, const Video& second, const AudioFingerprint::Alignment& sound)
+{
+    if (first.visualTimeline.size() < 3 || second.visualTimeline.size() < 3)
+        return KeyframeVerdict::undecided;
+    const bool firstIsLonger = first.duration >= second.duration;
+    const Video& longer = firstIsLonger ? first : second;
+    const Video& shorter = firstIsLonger ? second : first;
+    const VisualTimeline::Alignment pictures =
+        VisualTimeline::align(longer.visualTimeline, shorter.visualTimeline, longer.duration, shorter.duration);
+    if (!pictures.aligned)
+        return KeyframeVerdict::undecided;
+    // As the sound offset: time in first = time in second + offset.
+    const int64_t picturesOffset = firstIsLonger ? pictures.offsetMs : -pictures.offsetMs;
+    const int64_t tolerance = std::max<int64_t>(pictures.toleranceMs, MAX_SOUND_KEYFRAME_DISAGREEMENT_MS);
+    if (std::abs(picturesOffset - sound.offsetMs) > tolerance)
+        return KeyframeVerdict::undecided;
+    if (settledByKeyframes(pictures))
+        return KeyframeVerdict::sameVideo;
+    if (clearlyLookAlike(pictures))
+        return KeyframeVerdict::lookAlike;
+    return KeyframeVerdict::undecided;
+}
+
+int TrimmedCopyFinder::keyframeSimilarity(const Video& first, const Video& second)
+{
+    const bool firstIsLonger = first.duration >= second.duration;
+    const Video& longer = firstIsLonger ? first : second;
+    const Video& shorter = firstIsLonger ? second : first;
+    const VisualTimeline::Alignment pictures =
+        VisualTimeline::align(longer.visualTimeline, shorter.visualTimeline, longer.duration, shorter.duration);
+    return 64 - pictures.medianBitsApart;
+}
+
 TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const Prefs& prefs, Progress* progress)
 {
     QVector<int> withSound;
@@ -230,10 +273,11 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
         std::unique_ptr<Video> firstCapture;
         std::unique_ptr<Video> secondCapture;
         std::optional<TrimmedCopyMatch> match;
+        bool decided = false; // by keyframes, so no pictures need decoding
     };
     std::vector<Candidate> candidates;
     for (const auto& [first, second] : AudioFingerprint::candidatePairs(peaks))
-        candidates.push_back({first, second, {}, nullptr, nullptr, std::nullopt});
+        candidates.push_back({first, second, {}, nullptr, nullptr, std::nullopt, false});
     if (progress != nullptr)
         progress->total = static_cast<int>(candidates.size());
 
@@ -248,13 +292,39 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
         candidate.alignment =
             AudioFingerprint::align(AudioFingerprint::landmarks(first.audioPeaks),
                                     AudioFingerprint::landmarks(second.audioPeaks), first.duration, second.duration);
-        if (!candidate.alignment.aligned && progress != nullptr)
-            ++progress->done;
+        if (!candidate.alignment.aligned) {
+            if (progress != nullptr)
+                ++progress->done;
+            return;
+        }
+        // Keyframes settle most pairs without decoding: see keyframesAtSoundOffset().
+        switch (keyframesAtSoundOffset(first, second, candidate.alignment)) {
+        case KeyframeVerdict::sameVideo:
+            candidate.match = TrimmedCopyMatch{candidate.alignment.offsetMs, candidate.alignment.overlapMs,
+                                               keyframeSimilarity(first, second)};
+            candidate.decided = true;
+            if (progress != nullptr) {
+                ++progress->settledByKeyframes;
+                ++progress->done;
+            }
+            break;
+        case KeyframeVerdict::lookAlike:
+            candidate.decided = true;
+            if (progress != nullptr) {
+                ++progress->rejectedByKeyframes;
+                ++progress->done;
+            }
+            break;
+        case KeyframeVerdict::undecided:
+            if (progress != nullptr && first.visualTimeline.size() >= 3 && second.visualTimeline.size() >= 3)
+                ++progress->checkedFrameByFrame;
+            break;
+        }
     });
 
     // 2. Prepare capture copies on this one thread: constructing a Video writes state shared by all videos.
     for (Candidate& candidate : candidates)
-        if (candidate.alignment.aligned) {
+        if (candidate.alignment.aligned && !candidate.decided) {
             candidate.firstCapture = captureCopy(*videos[withSound[candidate.first]], prefs);
             candidate.secondCapture = captureCopy(*videos[withSound[candidate.second]], prefs);
         }
@@ -262,7 +332,7 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
     // 3. Confirm by picture, in parallel: each candidate decodes through its own copies, which are destroyed on this
     //    thread with the candidates, like they were created.
     QtConcurrent::blockingMap(candidates, [&](Candidate& candidate) {
-        if (!candidate.alignment.aligned || ScanControl::stopRequested())
+        if (!candidate.alignment.aligned || candidate.decided || ScanControl::stopRequested())
             return;
         const std::optional<int> similarity =
             confirmWithCaptureCopies(*candidate.firstCapture, *candidate.secondCapture, candidate.alignment);
@@ -283,7 +353,8 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
     // measures how much of the clip is found in it.
     QVector<int> withTimeline;
     for (int index = 0; index < videos.size(); ++index)
-        if (videos[index]->visualTimeline.size() >= 3 && videos[index]->duration >= AudioFingerprint::MIN_DURATION_MS)
+        if (videos[index]->visualTimeline.size() >= 3 && !videos[index]->visualTimelineOnlyForSound
+            && videos[index]->duration >= AudioFingerprint::MIN_DURATION_MS)
             withTimeline.append(index);
     std::vector<const std::vector<VisualTimeline::Sample>*> timelines;
     for (const int index : withTimeline)

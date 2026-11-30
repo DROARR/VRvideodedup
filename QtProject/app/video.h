@@ -88,6 +88,8 @@ class Video : public QObject
     bool audioPeaksAvailable = false;
     // Keyframe fingerprints over time, filled during processing when matching cut copies by picture is enabled.
     std::vector<VisualTimeline::Sample> visualTimeline;
+    // Read from the cache only to confirm sound pairs, while picture search is off: not searched for picture pairs.
+    bool visualTimelineOnlyForSound = false;
 
   private:
     struct ResolvedCapture {

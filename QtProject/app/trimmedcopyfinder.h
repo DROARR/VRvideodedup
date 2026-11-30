@@ -91,6 +91,17 @@ constexpr int MIN_KEYFRAMES_TO_DISMISS = 6;
 constexpr int MAX_LOOK_ALIKE_DISTINCTIVE_PERCENT = 20;
 bool clearlyLookAlike(const VisualTimeline::Alignment& alignment);
 
+// How a sound pair's keyframe timelines read at its sound offset (see keyframesAtSoundOffset() in the .cpp).
+enum class KeyframeVerdict {
+    sameVideo, // decisive keyframes agree with the sound: a match without decoding
+    lookAlike, // keyframes only look alike at that offset: dismissed without decoding
+    undecided  // no timelines, or they line up elsewhere or not decisively: pictures are decoded
+};
+KeyframeVerdict keyframesAtSoundOffset(const Video& first, const Video& second, const AudioFingerprint::Alignment& sound);
+int keyframeSimilarity(const Video& first, const Video& second);
+// Keyframes are a second or more apart and their offset is an estimate; a sound offset this close is the same one.
+constexpr int64_t MAX_SOUND_KEYFRAME_DISAGREEMENT_MS = 2000;
+
 // The frame by frame check of a picture timeline alignment (first = longer video, second = the clip): the refined,
 // frame exact match when it holds, none otherwise.
 std::optional<TrimmedCopyMatch> confirmTimeline(const QString& first, const QString& second,

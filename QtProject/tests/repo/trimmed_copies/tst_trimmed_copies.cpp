@@ -11,6 +11,7 @@
 #include "../../../app/prefs.h"
 #include "../../../app/trimmedcopyfinder.h"
 #include "../../../app/video.h"
+#include "../../../app/visualtimeline.h"
 
 #include <memory>
 
@@ -64,6 +65,7 @@ class TestTrimmedCopies : public QObject
     void test_soundAlignsCopiesAtTheirOffsets();
     void test_sharedSoundWithOtherPicturesIsRejected();
     void test_endToEndPairs();
+    void test_keyframesSettleSoundPairsLikeDecoding();
     void test_peaksAreCachedAndReused();
 
   private:
@@ -261,6 +263,46 @@ void TestTrimmedCopies::test_endToEndPairs()
     QVERIFY2(
         missing.isEmpty(),
         qPrintable(QStringLiteral("Missed pairs: %1").arg(QStringList(missing.begin(), missing.end()).join(", "))));
+}
+
+// Sound pairs whose keyframe timelines were cached by a picture scan are decided from them where decisive, instead of
+// decoding 8K pictures from a drive for every pair (days on a large library). The decisions must be the ones
+// decoding makes: the same pairs found, at the same offsets, and none of the negatives.
+void TestTrimmedCopies::test_keyframesSettleSoundPairsLikeDecoding()
+{
+    QVector<Video*> videos;
+    std::vector<std::shared_ptr<Video>> owners;
+    for (const QString& file : allFixtures) {
+        auto video = processed(file, Prefs::NO_CACHE);
+        QVERIFY2(video, qPrintable(file));
+        videos.append(video.get());
+        owners.push_back(std::move(video));
+    }
+    const TrimmedCopyMatches decoded = TrimmedCopyFinder::find(videos, Prefs());
+
+    for (Video* video : videos) {
+        const VisualTimeline::ExtractionResult timeline =
+            VisualTimeline::extract(video->_filePathName, VisualTimeline::Decoding::processorOnly);
+        QVERIFY2(timeline.error.isEmpty(), qPrintable(timeline.error));
+        video->visualTimeline = timeline.samples;
+        video->visualTimelineOnlyForSound = true; // as loaded from the cache with picture search off
+    }
+    TrimmedCopyFinder::Progress progress;
+    const TrimmedCopyMatches fromKeyframes = TrimmedCopyFinder::find(videos, Prefs(), &progress);
+    QCOMPARE(progress.done.load(), progress.total.load());
+    qInfo("sound pairs settled by keyframes: %d, dismissed: %d, decoded with timelines: %d",
+          progress.settledByKeyframes.load(), progress.rejectedByKeyframes.load(), progress.checkedFrameByFrame.load());
+
+    QCOMPARE(fromKeyframes.size(), decoded.size()); // and no picture pass: those timelines are only for sound
+    for (int left = 0; left < videos.size(); ++left)
+        for (int right = left + 1; right < videos.size(); ++right) {
+            const auto before = decoded.find(videos[left]->_filePathName, videos[right]->_filePathName);
+            const auto after = fromKeyframes.find(videos[left]->_filePathName, videos[right]->_filePathName);
+            const QString name = pairName(allFixtures[left], allFixtures[right]);
+            QVERIFY2(before.has_value() == after.has_value(), qPrintable(name));
+            if (before)
+                QCOMPARE(after->offsetMs, before->offsetMs); // the sound offset is kept, frame exact
+        }
 }
 
 void TestTrimmedCopies::test_peaksAreCachedAndReused()
