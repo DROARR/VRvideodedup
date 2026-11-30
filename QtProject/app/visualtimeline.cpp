@@ -1,7 +1,7 @@
 #include "visualtimeline.h"
 
 #include "audiofingerprint.h"
-#include "cardshrinker.h"
+#include "carddiagnostics.h"
 #include "ffmpeg.h"
 #include "ffmpegfileinput.h"
 #include "hardwaredecoding.h"
@@ -58,11 +58,10 @@ struct Decoder {
     ffmpeg::AVRational timeBase{0, 1};
     int64_t start = 0;
     bool onCard = false;
-    ffmpeg::AVFrame* copy = nullptr;        // a frame decoded on the card, copied back for the scaler
-    std::unique_ptr<CardShrinker> shrinker; // shrinks frames on the card before copying them back, when it can
+    ffmpeg::AVFrame* copy = nullptr; // a frame decoded on the card, copied back for the scaler
+    QString cardNote;                // why a decoder meant for the card is not on it, for the log
     ~Decoder()
     {
-        shrinker.reset(); // its views onto the decoder's surfaces go before the decoder
         ffmpeg::av_frame_free(&copy);
         ffmpeg::avcodec_free_context(&context); // before the slot is released, which frees the card's surfaces
     }
@@ -97,29 +96,38 @@ QString openDecoder(ffmpeg::AVFormatContext* format, bool keyframesOnly, Decodin
         decoder.context->thread_count = 2;
     }
     if (decoding == Decoding::cardWhenFree) {
-        decoder.slot = HardwareDecoding::tryAcquire();
+        const ffmpeg::AVPixFmtDescriptor* layout =
+            ffmpeg::av_pix_fmt_desc_get(static_cast<ffmpeg::AVPixelFormat>(stream->codecpar->format));
+        decoder.slot = HardwareDecoding::tryAcquire(HardwareDecoding::unitsFor(
+            stream->codecpar->width, stream->codecpar->height, layout ? layout->comp[0].depth : 8));
         decoder.onCard = HardwareDecoding::attach(decoder.context, codec, decoder.slot);
-        if (!decoder.onCard)
+        if (!decoder.onCard) {
+            if (decoder.slot.noConnection())
+                decoder.cardNote = QStringLiteral("no new connection to the graphics card could be made [FFmpeg: %1]")
+                                       .arg(HardwareDecoding::takeCardMessage());
+            else if (!decoder.slot)
+                decoder.cardNote = QStringLiteral("the graphics card stayed full (%1 of %2 units in use)")
+                                       .arg(HardwareDecoding::unitsInUse())
+                                       .arg(HardwareDecoding::budgetUnits());
+            else
+                decoder.cardNote = QStringLiteral("the graphics card has no decoder for this format");
             decoder.slot = {}; // free the slot for a video the card can decode
-        else {
-            decoder.copy = ffmpeg::av_frame_alloc();
-            decoder.shrinker = std::make_unique<CardShrinker>();
         }
+        else
+            decoder.copy = ffmpeg::av_frame_alloc();
     }
     if (ffmpeg::avcodec_open2(decoder.context, codec, nullptr) < 0)
         return QStringLiteral("could not open the decoder for its picture");
     return {};
 }
 
-// The decoded frame where the scaler can read it: shrunk on the card and copied back if decoded there, or copied back
-// whole when the card cannot shrink it. Null if copying failed.
+// The decoded frame where the scaler can read it: copied back whole from the card if decoded there. Null if copying
+// failed. Not shrunk on the card first: doing that with the card's video processor (D3D11) saved ~3 s per 8K video
+// but in long scans made Windows reset card connections ("device reset": a badly formed command), after which the
+// card refused videos and a scan froze; an hour of scanning without it had none of that.
 const ffmpeg::AVFrame* readableFrame(const ffmpeg::AVFrame* frame, const Decoder& decoder)
 {
-    if (decoder.copy == nullptr)
-        return frame;
-    if (const ffmpeg::AVFrame* shrunk = decoder.shrinker->shrink(frame))
-        return shrunk;
-    return HardwareDecoding::toSystemMemory(frame, decoder.copy);
+    return decoder.copy != nullptr ? HardwareDecoding::toSystemMemory(frame, decoder.copy) : frame;
 }
 
 int64_t streamMs(int64_t timestamp, const Decoder& decoder)
@@ -209,10 +217,26 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
         return result;
     }
     Decoder decoder;
+    // On any return: a connection the card failed on (or declined a format on that it decoded before) is closed
+    // rather than lent to another video. Destroyed before the decoder, while its slot is still held.
+    struct CloseConnectionIfFailed {
+        Decoder& decoder;
+        ExtractionResult& result;
+        ~CloseConnectionIfFailed()
+        {
+            if (!decoder.onCard || result.decodedOnCard)
+                return;
+            const bool failed = !result.error.isEmpty() || result.samples.empty();
+            if (failed || HardwareDecoding::decodedOnCardBefore(result.pictureFormat))
+                decoder.slot.markBroken();
+        }
+    } closeConnectionIfFailed{decoder, result};
+    HardwareDecoding::clearCardMessage();
     result.error = openDecoder(input.context(), true, decoding, decoder);
+    triedCard = decoder.onCard; // also when opening failed on the card, so that the processor tries it again
+    result.cardNote = decoder.cardNote;
     if (!result.error.isEmpty())
         return result;
-    triedCard = decoder.onCard;
     {
         const ffmpeg::AVCodecParameters* picture = input.context()->streams[decoder.stream]->codecpar;
         const char* profile = ffmpeg::avcodec_profile_name(picture->codec_id, picture->profile);
@@ -353,6 +377,13 @@ ExtractionResult extractOnce(const QString& filePathName, Decoding decoding, boo
     if (failedCopiesFromCard > 0 && result.error.isEmpty())
         result.error =
             QStringLiteral("could not copy %1 pictures back from the graphics card").arg(failedCopiesFromCard);
+    // Windows removing the card connection, for the log.
+    if (decoder.onCard) {
+        const std::string removed = removedCardConnectionReason(decoder.context->hw_device_ctx);
+        if (!removed.empty())
+            result.cardTrouble =
+                QStringLiteral("connection removed by Windows: %1").arg(QString::fromStdString(removed));
+    }
     ffmpeg::sws_freeContext(scaler);
     ffmpeg::av_frame_free(&frame);
     ffmpeg::av_packet_free(&packet);
@@ -364,12 +395,33 @@ ExtractionResult extract(const QString& filePathName, Decoding decoding)
 {
     bool triedCard = false;
     ExtractionResult result = extractOnce(filePathName, decoding, triedCard);
+    const QString ffmpegSays = HardwareDecoding::takeCardMessage();
+    const bool cardFailed = triedCard && (!result.error.isEmpty() || result.samples.empty());
+    // The card declining a format it decoded earlier this session is a failure of that video's connection, which
+    // extractOnce() then closed. Declining a format it never decoded (8K H.264 on NVIDIA cards) is just what the card
+    // can do, and FFmpeg then decodes on the processor.
+    const bool declinedKnownFormat = triedCard && !cardFailed && !result.decodedOnCard
+                                     && HardwareDecoding::decodedOnCardBefore(result.pictureFormat);
+    if (result.decodedOnCard)
+        HardwareDecoding::noteDecodedOnCard(result.pictureFormat);
+    const QString cardTrouble = result.cardTrouble;
+    QString cardNote = result.cardNote;
+    if (triedCard && !result.decodedOnCard) {
+        cardNote = cardFailed ? QStringLiteral("the graphics card failed: %1")
+                                    .arg(result.error.isEmpty() ? QStringLiteral("no pictures") : result.error)
+                   : declinedKnownFormat ? QStringLiteral("the graphics card declined a format it decoded earlier")
+                                         : QStringLiteral("the graphics card declined this format");
+        if (!ffmpegSays.isEmpty())
+            cardNote += QStringLiteral(" [FFmpeg: %1]").arg(ffmpegSays);
+    }
     // The processor decodes anything FFmpeg can; the card may not (an unusual profile, a size beyond its limit, a
     // driver problem), and then reports errors or yields no pictures. Redoing such a video on the processor keeps
     // the card a pure speed-up: it never loses a timeline the processor would have found.
     const bool stopped = ScanControl::stopRequested();
-    if (triedCard && !stopped && (!result.error.isEmpty() || result.samples.empty()))
+    if (cardFailed && !stopped)
         result = extractOnce(filePathName, Decoding::processorOnly, triedCard);
+    result.cardNote = cardNote;
+    result.cardTrouble = cardTrouble;
     return result;
 }
 
@@ -384,9 +436,20 @@ std::vector<Sample> decodeRangeOnce(const QString& filePathName, int64_t fromMs,
     if (input.context() == nullptr)
         return samples;
     Decoder decoder;
-    if (!openDecoder(input.context(), false, decoding, decoder).isEmpty())
+    // A connection the card gave no frames on is closed rather than lent to another video.
+    struct CloseConnectionIfFailed {
+        Decoder& decoder;
+        const std::vector<Sample>& samples;
+        ~CloseConnectionIfFailed()
+        {
+            if (decoder.onCard && samples.empty())
+                decoder.slot.markBroken();
+        }
+    } closeConnectionIfFailed{decoder, samples};
+    const QString opened = openDecoder(input.context(), false, decoding, decoder);
+    decodedOnCard = decoder.onCard; // also when opening failed on the card, so that the processor tries it again
+    if (!opened.isEmpty())
         return samples;
-    decodedOnCard = decoder.onCard;
 
     const int64_t target =
         decoder.start + std::max<int64_t>(0, fromMs) * decoder.timeBase.den / (1000LL * decoder.timeBase.num);

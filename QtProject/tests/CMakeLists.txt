@@ -18,7 +18,7 @@ set(COMMON_APP_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/audiofingerprint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/trimmedcopyfinder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/ffmpegfileinput.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../app/cardshrinker.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../app/carddiagnostics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/hardwaredecoding.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/visualtimeline.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/comparison/internal/videopairmatcher.cpp
