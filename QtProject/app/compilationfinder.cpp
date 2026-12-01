@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <climits>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 
