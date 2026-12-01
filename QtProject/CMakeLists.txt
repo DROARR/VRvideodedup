@@ -118,6 +118,8 @@ set(PROJECT_SOURCES
     app/video.cpp
     app/video.h
     app/audiofingerprint.cpp
+    app/compilationfinder.cpp
+    app/compilationfinder.h
     app/audiofingerprint.h
     app/trimmedcopyfinder.cpp
     app/trimmedcopyfinder.h

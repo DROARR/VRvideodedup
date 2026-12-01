@@ -3,11 +3,13 @@
 
 #include <QHash>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "audiofingerprint.h"
 #include "visualtimeline.h"
@@ -21,6 +23,20 @@ struct TrimmedCopyMatch {
     int pictureSimilarity = 0;        // lowest pHash similarity (out of 64) among the frames that confirmed the pair
     bool byPicture = false;           // found by picture timelines because their sound did not line up
     bool offsetFromKeyframes = false; // settled from keyframes alone: offset within a keyframe spacing, not exact
+    // Set when one of the two is a compilation and the other one of its sources (see CompilationFinder): which one,
+    // how much of it comes from other videos, from how many.
+    QString compilationFile;
+    int compilationCoveragePercent = 0;
+    int compilationSources = 0;
+    bool compilationMayBeOriginal = false;
+};
+
+// For the scan log: each compilation found, its sources longest share first.
+struct CompilationSummary {
+    QString file;
+    int coveragePercent = 0;
+    QStringList sources;
+    bool mayBeOriginal = false;
 };
 
 // Pairs of videos that are the same content at an offset: trimmed, cut, given another intro or remastered copies.
@@ -34,10 +50,13 @@ class TrimmedCopyMatches
     // The match with offsetMs expressed for the order asked, if this pair was found.
     std::optional<TrimmedCopyMatch> find(const QString& first, const QString& second) const;
     int size() const { return static_cast<int>(_matches.size()); }
+    void addCompilation(CompilationSummary compilation) { _compilations.push_back(std::move(compilation)); }
+    const std::vector<CompilationSummary>& compilations() const { return _compilations; }
 
   private:
     static QString key(const QString& first, const QString& second);
     QHash<QString, TrimmedCopyMatch> _matches; // offsets stored for the key's (sorted) order
+    std::vector<CompilationSummary> _compilations;
 };
 
 namespace TrimmedCopyFinder
@@ -52,6 +71,7 @@ struct Progress {
     std::atomic<int> settledByKeyframes{0};  // picture pairs matched from their keyframes alone (settledByKeyframes())
     std::atomic<int> rejectedByKeyframes{0}; // picture pairs dismissed from their keyframes alone (clearlyLookAlike())
     std::atomic<int> checkedFrameByFrame{0};
+    std::atomic<int> compilations{0};
 };
 
 // Picture timeline alignments are confirmed frame by frame: at least two of three aligned keyframes of the shorter
@@ -65,6 +85,7 @@ constexpr int64_t OFFSET_MATCH_TOLERANCE_MS = 150;
 // Videos must have been processed with the matching options enabled, so that sound peaks and picture timelines are
 // loaded. Sound is tried first; pairs it did not match are then tried by picture when timelines are present.
 TrimmedCopyMatches find(const QVector<Video*>& videos, const Prefs& prefs, Progress* progress = nullptr);
+void addCompilations(const QVector<Video*>& videos, TrimmedCopyMatches& matches, Progress* progress);
 
 // The picture check on its own: the lowest similarity of the agreeing frames when at least two compared frames
 // agree (and at most one does not), none otherwise.

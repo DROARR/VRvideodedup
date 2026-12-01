@@ -311,16 +311,32 @@ void MainWindow::findTrimmedCopies()
     const bool cancelled = ScanControl::stopRequested();
     ScanControl::requestStop(false);
     _prefs._trimmedCopyMatches = std::make_shared<const TrimmedCopyMatches>(search.result());
-    addStatusMessage(QStringLiteral("[%1] Found %2 pair(s) of trimmed, cut or remastered copies%3 (of %4 possible "
-                                    "pairs; by picture from keyframes %5 copies and %6 look-alikes, %7 checked frame "
-                                    "by frame)")
+    addStatusMessage(QStringLiteral("[%1] Found %2 pair(s) of trimmed, cut or remastered copies and compilations "
+                                    "with their sources%3 (of %4 possible pairs; by picture from keyframes %5 copies and "
+                                    "%6 look-alikes, %7 checked frame by frame; %8 compilations)")
                          .arg(QTime::currentTime().toString())
                          .arg(_prefs._trimmedCopyMatches->size())
                          .arg(cancelled ? QStringLiteral(" before the search was cancelled") : QString())
                          .arg(progress.total.load())
                          .arg(progress.settledByKeyframes.load())
                          .arg(progress.rejectedByKeyframes.load())
-                         .arg(progress.checkedFrameByFrame.load()));
+                         .arg(progress.checkedFrameByFrame.load())
+                         .arg(progress.compilations.load()));
+    // Compilations are listed here, not only in the comparison window: deleting them is a decision about the whole
+    // video, which is easier to make seeing all its sources at once.
+    for (const CompilationSummary& compilation : _prefs._trimmedCopyMatches->compilations()) {
+        QStringList sources;
+        for (const QString& source : compilation.sources)
+            sources.append(QDir::toNativeSeparators(source));
+        addStatusMessage(QStringLiteral("%1: %2 (%3% of it from %4 other videos: %5)")
+                             .arg(compilation.mayBeOriginal ? QStringLiteral("Compilation, or an original whose parts "
+                                                                             "went into compilations")
+                                                            : QStringLiteral("Compilation"))
+                             .arg(QDir::toNativeSeparators(compilation.file))
+                             .arg(compilation.coveragePercent)
+                             .arg(compilation.sources.size())
+                             .arg(sources.join(QStringLiteral("; "))));
+    }
 }
 
 void MainWindow::finishFindDuplicates()

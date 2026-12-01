@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "compilationfinder.h"
 #include "scancontrol.h"
 #include "video.h"
 #include "visualfingerprint.h"
@@ -411,5 +412,48 @@ TrimmedCopyMatches TrimmedCopyFinder::find(const QVector<Video*>& videos, const 
         if (candidate.match)
             matches.insert(videos[candidate.longer]->_filePathName, videos[candidate.shorter]->_filePathName,
                            *candidate.match);
+    if (!ScanControl::stopRequested())
+        addCompilations(videos, matches, progress);
     return matches;
+}
+
+// Compilations by keyframes, on every timeline loaded: those of the picture search, or those cached by an earlier one
+// when only sound is searched (see CompilationFinder for why the pair searches above miss them). Each compilation is
+// paired with each of its sources, so the comparison window shows them, labelled as such.
+void TrimmedCopyFinder::addCompilations(const QVector<Video*>& videos, TrimmedCopyMatches& matches, Progress* progress)
+{
+    std::vector<CompilationFinder::Timeline> timelines;
+    std::vector<int> videoOf;
+    for (int index = 0; index < videos.size(); ++index)
+        if (videos[index]->visualTimeline.size() >= static_cast<size_t>(CompilationFinder::MIN_SEGMENT_KEYFRAMES)) {
+            timelines.push_back({videos[index]->_filePathName, videos[index]->duration, &videos[index]->visualTimeline});
+            videoOf.push_back(index);
+        }
+    if (timelines.size() < 3)
+        return;
+    const std::vector<CompilationFinder::Compilation> compilations =
+        CompilationFinder::find(timelines, progress ? &progress->done : nullptr, progress ? &progress->total : nullptr);
+    for (const CompilationFinder::Compilation& compilation : compilations) {
+        const Video& whole = *videos[videoOf[compilation.video]];
+        CompilationSummary summary;
+        summary.file = whole._filePathName;
+        summary.coveragePercent = compilation.coveragePercent;
+        summary.mayBeOriginal = compilation.mayBeOriginal;
+        for (const CompilationFinder::Source& source : compilation.sources) {
+            const Video& from = *videos[videoOf[source.video]];
+            summary.sources.append(from._filePathName);
+            // A pair already found keeps its own offset and evidence; it only learns it is part of a compilation.
+            TrimmedCopyMatch match = matches.find(whole._filePathName, from._filePathName)
+                                         .value_or(TrimmedCopyMatch{source.longest.offsetMs, source.coveredMs,
+                                                                    64 - source.longest.medianBitsApart, true, true});
+            match.compilationFile = whole._filePathName;
+            match.compilationCoveragePercent = compilation.coveragePercent;
+            match.compilationSources = static_cast<int>(compilation.sources.size());
+            match.compilationMayBeOriginal = compilation.mayBeOriginal;
+            matches.insert(whole._filePathName, from._filePathName, match);
+        }
+        matches.addCompilation(std::move(summary));
+    }
+    if (progress != nullptr)
+        progress->compilations = static_cast<int>(compilations.size());
 }

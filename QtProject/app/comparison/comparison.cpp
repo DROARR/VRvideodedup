@@ -783,6 +783,28 @@ void Comparison::updateUI()
                                   "confirmed by comparing pictures at the matching times (%1/64 same bits at worst). "
                                   "Their lengths differ, so automatic deletion skips this pair."))
                 .arg(_trimmedCopy->pictureSimilarity));
+        if (!_trimmedCopy->compilationFile.isEmpty()) {
+            // Which side is the compilation matters more than the offset: it is the one the person may delete.
+            const bool leftIsCompilation = _leftVideo < _videos.size()
+                                           && _videos[_leftVideo]->_filePathName == _trimmedCopy->compilationFile;
+            ui->identicalBits->setText(
+                QStringLiteral("%1 is %2: %3% of it comes from %4 other videos; %5 of it from the %6 one")
+                    .arg(leftIsCompilation ? QStringLiteral("Left") : QStringLiteral("Right"))
+                    .arg(_trimmedCopy->compilationMayBeOriginal ? QStringLiteral("a compilation, or an original")
+                                                                : QStringLiteral("a compilation"))
+                    .arg(_trimmedCopy->compilationCoveragePercent)
+                    .arg(_trimmedCopy->compilationSources)
+                    .arg(readableDuration(_trimmedCopy->overlapMs))
+                    .arg(leftIsCompilation ? QStringLiteral("right") : QStringLiteral("left")));
+            ui->identicalBits->setToolTip(
+                QStringLiteral("Compilation: a video stitched together from stretches of other videos, each found by "
+                               "lining up their keyframes. Each of its sources is shown paired with it.%1")
+                    .arg(_trimmedCopy->compilationMayBeOriginal
+                             ? QStringLiteral(" Most of its sources are found to be compilations drawing from it too: "
+                                              "it may instead be an original whose parts went into several "
+                                              "compilations. Watch both before deleting either.")
+                             : QString()));
+        }
     }
     else {
         ui->identicalBits->setToolTip(QString());

@@ -17,6 +17,7 @@ set(COMMON_APP_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/visualfingerprint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/audiofingerprint.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/trimmedcopyfinder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../app/compilationfinder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/ffmpegfileinput.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/carddiagnostics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../app/hardwaredecoding.cpp
@@ -193,4 +194,8 @@ set_tests_properties(test_repo_trimmed_copies PROPERTIES LABELS "repo-fixtures")
 # Clips cut from a longer video with different sound, matched by keyframe timelines and confirmed frame by frame.
 add_qt_test(test_repo_picture_cuts SOURCES repo/picture_cuts/tst_picture_cuts.cpp)
 set_tests_properties(test_repo_picture_cuts PROPERTIES LABELS "repo-fixtures")
+
+# Compilations stitched from stretches of several videos, found by keyframe timelines.
+add_qt_test(test_repo_compilations SOURCES repo/compilations/tst_compilations.cpp)
+set_tests_properties(test_repo_compilations PROPERTIES LABELS "repo-fixtures")
 set_tests_properties(test_repo_vr_robustness PROPERTIES LABELS "repo-fixtures")
